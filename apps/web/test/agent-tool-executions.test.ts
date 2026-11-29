@@ -52,8 +52,9 @@ describe("toolExecutions: os cinco cenários com as tools do produto", () => {
     expect(toolContent(1, "A1")).toBe(sentToModel(execution));
   });
 
-  it("2. execute lança (exceção não prevista): FAILED, result é a mensagem crua que chegou ao modelo", async () => {
-    // A busca captura a falha dos artigos, mas o registro do erro lança: exceção fora das previstas.
+  it("2. execute lança (exceção não prevista): T6 encerrada, FAILED com { available: false }, sem a mensagem no corpo", async () => {
+    // A busca captura a falha dos artigos, mas o registro do erro lança: exceção fora das previstas. A
+    // captura do runTool (T6, decisão do autor, 2026-11-29) devolve { available: false }.
     const { phase1 } = await turn({
       script: [toolCalls(["A1", "searchArticles", { query: "horario" }]), text("fim")],
       articles: failingArticles,
@@ -63,10 +64,11 @@ describe("toolExecutions: os cinco cenários com as tools do produto", () => {
       clock: steppingClock(7),
     });
     expect(phase1.toolExecutions).toStrictEqual([
-      { sequence: 0, stepIndex: 0, name: "searchArticles", status: "FAILED", durationMs: 7, origin: "MODEL", args: { query: "horario" }, result: "registro de erro indisponível" },
+      { sequence: 0, stepIndex: 0, name: "searchArticles", status: "FAILED", durationMs: 7, origin: "MODEL", args: { query: "horario" }, result: { available: false } },
     ]);
-    // Risco conhecido (plano T6): a mensagem crua da exceção chega ao modelo.
-    expect(toolContent(1, "A1")).toBe("registro de erro indisponível");
+    expect(phase1.toolDiagnostics).toStrictEqual([{ failureKind: "TECHNICAL", detail: "EXECUTE_EXCEPTION" }]);
+    expect(toolContent(1, "A1")).toBe('{"available":false}');
+    expect(JSON.stringify(ollama.requests[1]?.body)).not.toContain("registro de erro indisponível");
   });
 
   it("3. execute devolve falha sem lançar: FAILED pelo outcome da F5, { available: false } no registro e no modelo", async () => {
@@ -166,7 +168,7 @@ describe("toolExecutions: instrumentação incompleta ou incoerente vira erro ti
     recorder.executeOutcome("A1", "SUCCESS");
     recorder.hooks.afterToolCall(hookCall("A1", "searchArticles"));
     recorder.onStepFinish({ content: [call("A1", "searchArticles"), result("A1", "searchArticles", { type: "json", value: { articles: [] } })] });
-    expect(recorder.finish(2).map((e) => [e.sequence, e.stepIndex])).toStrictEqual([[0, 1]]);
+    expect(recorder.finish(2).executions.map((e) => [e.sequence, e.stepIndex])).toStrictEqual([[0, 1]]);
   });
 
   it("tool-call sem tool-result", () => {

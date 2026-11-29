@@ -13,7 +13,11 @@ import type { AddressInfo } from "node:net";
 export type ToolCallSpec = [id: string, name: string, args: unknown];
 
 // Uma resposta do modelo roteirizada: tool calls (finish_reason tool_calls) ou texto (stop).
-export type ScriptedReply = { kind: "tool_calls"; calls: ToolCallSpec[]; content?: string | null } | { kind: "text"; text: string };
+export type ModelReply = { kind: "tool_calls"; calls: ToolCallSpec[]; content?: string | null } | { kind: "text"; text: string };
+
+// Roteiro de uma requisição: resposta do modelo, erro HTTP do provider (F7b) ou resposta atrasada
+// (F7b: cancelamento pelo sinal antes da resposta).
+export type ScriptedReply = ModelReply | { kind: "http_error"; status: number } | { kind: "delayed"; ms: number; reply: ModelReply };
 
 export interface SeenModelRequest {
   method: string;
@@ -21,6 +25,8 @@ export interface SeenModelRequest {
   headers: IncomingHttpHeaders;
   rawBody: string;
   body: Record<string, unknown>;
+  // Corpo exato da resposta enviada pelo falso (F7b: arguments roteirizados como texto bruto).
+  rawResponse: string;
 }
 
 export interface FakeOllama {
@@ -31,18 +37,18 @@ export interface FakeOllama {
   close(): Promise<void>;
 }
 
-export const toolCalls = (...calls: ToolCallSpec[]): ScriptedReply => ({
+export const toolCalls = (...calls: ToolCallSpec[]): ModelReply => ({
   kind: "tool_calls",
   calls,
 });
-export const text = (value: string): ScriptedReply => ({
+export const text = (value: string): ModelReply => ({
   kind: "text",
   text: value,
 });
 
 const USAGE = { prompt_tokens: 900, completion_tokens: 20, total_tokens: 920 };
 
-function completionJson(reply: ScriptedReply) {
+function completionJson(reply: ModelReply) {
   const message =
     reply.kind === "text"
       ? { role: "assistant", content: reply.text }
@@ -75,7 +81,7 @@ function completionJson(reply: ScriptedReply) {
 }
 
 // SSE no formato chat.completion.chunk, encerrado com data: [DONE].
-function completionSse(reply: ScriptedReply): string {
+function completionSse(reply: ModelReply): string {
   const chunk = (delta: unknown, finish: string | null, usage?: unknown) =>
     `data: ${JSON.stringify({
       id: "chatcmpl-falso",
@@ -131,24 +137,44 @@ export async function startFakeOllama(): Promise<FakeOllama> {
       } catch {
         body = {};
       }
+      const scripted = replies[requests.length] ?? text("FORA DO ROTEIRO");
+      const stream = body["stream"] === true;
+      if (scripted.kind === "http_error") {
+        const rawResponse = JSON.stringify({ error: { message: "erro roteirizado do Ollama falso" } });
+        requests.push({ method: req.method ?? "", path: req.url ?? "", headers: req.headers, rawBody, body, rawResponse });
+        res.writeHead(scripted.status, { "content-type": "application/json" });
+        res.end(rawResponse);
+        return;
+      }
+      const reply = scripted.kind === "delayed" ? scripted.reply : scripted;
+      const delayMs = scripted.kind === "delayed" ? scripted.ms : 0;
+      const rawResponse = stream ? completionSse(reply) : JSON.stringify(completionJson(reply));
       requests.push({
         method: req.method ?? "",
         path: req.url ?? "",
         headers: req.headers,
         rawBody,
         body,
+        rawResponse,
       });
-      const reply = replies[requests.length - 1] ?? text("FORA DO ROTEIRO");
-      if (body["stream"] === true) {
+      if (delayMs > 0) {
+        // Resposta atrasada (só JSON): o sinal do teste cancela antes; a conexão é fechada no close.
+        setTimeout(() => {
+          if (res.destroyed) return;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(rawResponse);
+        }, delayMs);
+        return;
+      }
+      if (stream) {
         res.writeHead(200, {
           "content-type": "text/event-stream",
           "cache-control": "no-cache",
         });
-        res.end(completionSse(reply));
       } else {
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify(completionJson(reply)));
       }
+      res.end(rawResponse);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));

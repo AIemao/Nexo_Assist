@@ -3,11 +3,13 @@
 import { createPhaseAgents } from "../../src/server/agent/agent";
 import { runPhase1, runPhase2, toMessages, type HistoryTurn, type Phase1Output } from "../../src/server/agent/phases";
 import type { Clock } from "../../src/server/agent/tool-executions";
-import { createAgentTools } from "../../src/server/agent/tools";
+import { AGENT_TOOL_NAMES, createAgentTools } from "../../src/server/agent/tools";
 import { bundledArticleRepository, type ArticleRepository } from "../../src/server/knowledge/articles";
 import type { ConversationText } from "../../src/server/knowledge/operating-system";
 import type { ErrorLogger } from "../../src/server/observability/error-log";
 import { createTicketServiceClient, type TicketServiceClient } from "../../src/server/ticket-service/client";
+import type { InteractionContext } from "../../src/domain/conversation";
+import { runTurn as runAgentTurnInMemory, type TurnOutcome } from "../../src/server/agent/turn";
 import type { FakeOllama, ScriptedReply } from "./fake-ollama";
 
 // Interpretação válida no schema da fase 2, como no gerador da referência.
@@ -49,11 +51,49 @@ export async function runTurn(options: TurnOptions): Promise<TurnRun> {
     agent: agents.phase1,
     messages,
     turn: { actor: SESSION_ACTOR, messages: options.messages ?? [] },
+    toolNames: AGENT_TOOL_NAMES,
     ...(options.clock === undefined ? {} : { clock: options.clock }),
   });
   if (options.phase2 !== true) return { phase1 };
   const phase2 = await runPhase2({ agent: agents.phase2, messages, phase1ResponseMessages: phase1.responseMessages });
   return { phase1, phase2 };
+}
+
+// Turno inteiro pelo orquestrador da F7b (src/server/agent/turn.ts), com as mesmas bordas falsas.
+export interface AgentTurnOptions extends Omit<TurnOptions, "phase2"> {
+  interactionContext?: InteractionContext;
+  signal?: AbortSignal;
+  deadline?: () => AbortSignal;
+}
+
+export async function runAgentTurn(options: AgentTurnOptions): Promise<TurnOutcome> {
+  options.ollama.script(options.script);
+  const logError = options.logError ?? (() => {});
+  const articles = options.articles ?? bundledArticleRepository;
+  const tools = createAgentTools({
+    articles,
+    ticketService:
+      options.ticketService ?? createTicketServiceClient({ baseUrl: options.ticketServiceUrl, sleep: async () => {}, attemptTimeoutMs: 200 }),
+    logError,
+  });
+  const input = options.input ?? "Qual é o horário de atendimento do service desk?";
+  return runAgentTurnInMemory(
+    {
+      history: options.history ?? [],
+      input,
+      persistedMessages: options.messages ?? [{ authorType: "EMPLOYEE", content: input }],
+      actor: SESSION_ACTOR,
+      interactionContext: options.interactionContext ?? { flow: "NONE", stage: "IDLE" },
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    },
+    {
+      agents: createPhaseAgents(options.ollama.baseUrl, tools),
+      articles,
+      logError,
+      ...(options.clock === undefined ? {} : { clock: options.clock }),
+      ...(options.deadline === undefined ? {} : { deadline: options.deadline }),
+    },
+  );
 }
 
 // Relógio falso: avança passo milissegundos a cada leitura.

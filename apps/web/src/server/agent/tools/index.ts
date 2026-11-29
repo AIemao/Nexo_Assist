@@ -14,7 +14,8 @@ import { runTool } from "./turn-context";
 // iguais aos da referência (descrições do descriptions.ts copiado na F3, importado sem alteração;
 // schemas montados com Zod e @nexo/contracts, sem código do spike). A viewMyTicket é a extensão da F6
 // (desvio D-1), registrada depois das quatro, no fim. Ao modelo vai só o result das funções da F5 e da
-// F6; status e meta ficam com o código (registro de toolExecutions).
+// F6; status e meta ficam com o código (registro de toolExecutions). As três tools de leitura capturam
+// exceção inesperada (T6, decisão do autor, 2026-11-29): { available: false } e registro só de tipo.
 
 export const searchArticlesInputSchema = z.strictObject({
   query: z.string().min(1).describe(ARGUMENT_DESCRIPTIONS_V4.searchArticles.query),
@@ -57,13 +58,17 @@ export function createAgentTools(deps: AgentToolDeps) {
       description: TOOL_DESCRIPTIONS_V4.searchArticles,
       inputSchema: searchArticlesInputSchema,
       execute: (input, context) =>
-        runTool(context, (turn) => executeSearchArticles(input, { messages: turn.messages }, { articles: deps.articles, logError: deps.logError })),
+        runTool(context, (turn) => executeSearchArticles(input, { messages: turn.messages }, { articles: deps.articles, logError: deps.logError }), {
+          logContext: "knowledge",
+          logError: deps.logError,
+        }),
     }),
     listMyTickets: createTool({
       id: "listMyTickets",
       description: TOOL_DESCRIPTIONS_V4.listMyTickets,
       inputSchema: listMyTicketsInputSchema,
-      execute: (input, context) => runTool(context, (turn) => executeListMyTickets(input, { actor: turn.actor }, ticketDeps)),
+      execute: (input, context) =>
+        runTool(context, (turn) => executeListMyTickets(input, { actor: turn.actor }, ticketDeps), { logContext: "tickets", logError: deps.logError }),
     }),
     proposeTicketDraft: createTool({
       id: "proposeTicketDraft",
@@ -81,9 +86,14 @@ export function createAgentTools(deps: AgentToolDeps) {
       id: VIEW_MY_TICKET_NAME,
       description: VIEW_MY_TICKET_DESCRIPTION,
       inputSchema: viewMyTicketInputSchema,
-      execute: (input, context) => runTool(context, (turn) => executeViewMyTicket(input, { actor: turn.actor }, ticketDeps)),
+      execute: (input, context) =>
+        runTool(context, (turn) => executeViewMyTicket(input, { actor: turn.actor }, ticketDeps), { logContext: "tickets", logError: deps.logError }),
     }),
   };
 }
 
 export type AgentTools = ReturnType<typeof createAgentTools>;
+
+// Nomes das tools registradas, na ordem de registro (o registro de toolExecutions separa a tool
+// inexistente dos argumentos malformados por esta lista; teste de igualdade com createAgentTools).
+export const AGENT_TOOL_NAMES = ["searchArticles", "listMyTickets", "proposeTicketDraft", "requestHandoff", VIEW_MY_TICKET_NAME] as const;
