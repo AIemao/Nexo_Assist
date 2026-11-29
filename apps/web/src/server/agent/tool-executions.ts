@@ -3,22 +3,24 @@
 //
 // Mecanismos (API pública do @mastra/core 1.81.0, provados em test/mastra-lifecycle.test.ts):
 // - onStepFinish: um por passo, em ordem. A posição dá o stepIndex; as partes tool-call de step.content,
-//   na ordem da mensagem do assistant, dão sequence, name e args (como o modelo enviou); a parte
-//   tool-result dá o result (o que foi ao modelo: o value quando o tipo é json, com as chaves na ordem
-//   em que o Mastra o envia; a string quando é error-text).
-// - onChunk: o chunk tool-error marca exceção no execute e tool inexistente.
+//   na ordem da mensagem do assistant, dão sequence, name e args; a parte tool-result dá o result (o que
+//   foi ao modelo: o value quando o tipo é json, com as chaves na ordem em que o Mastra o envia; a
+//   string quando é error-text).
+// - onChunk: o chunk tool-error marca exceção no execute, tool inexistente e argumentos malformados; os
+//   chunks tool-call-delta trazem o texto bruto dos argumentos (F7b).
 // - beforeToolCall e afterToolCall: disparam para tool registrada, inclusive na recusa de validação;
-//   medem durationMs. Nunca disparam para tool inexistente.
+//   medem durationMs. Nunca disparam para tool inexistente nem para argumentos malformados.
 // - execute das tools do produto: marca a entrada e guarda o outcome das funções da F5 e da F6.
 // Correlação sempre por toolCallId, nunca pela ordem de chegada dos callbacks. Convenções (decisões do
-// autor, 2026-11-27): sequence e stepIndex com base 0; stepIndex conta também os passos sem tool call;
-// durationMs de beforeToolCall a afterToolCall, por relógio injetável e monotônico; tool inexistente com
-// durationMs 0. Sinais incompletos ou incoerentes lançam ToolInstrumentationError, nunca SUCCESS.
+// autor, 2026-11-27 e 2026-11-29): sequence e stepIndex com base 0; stepIndex conta também os passos
+// sem tool call; durationMs de beforeToolCall a afterToolCall, por relógio injetável e monotônico; tool
+// inexistente e argumentos malformados com durationMs 0. Sinais incompletos ou incoerentes lançam
+// ToolInstrumentationError, nunca SUCCESS.
 
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue };
 
 export type ToolExecutionStatus = "SUCCESS" | "FAILED";
-// MODEL: emitida pelo modelo na fase 1. CODE: executada pelo código (D25, F7b); não produzida nesta fatia.
+// MODEL: emitida pelo modelo na fase 1. CODE: executada pelo código na recuperação da busca (AF D25).
 export type ToolExecutionOrigin = "MODEL" | "CODE";
 
 export interface ToolExecution {
@@ -55,19 +57,48 @@ export class ToolInstrumentationError extends Error {
 // Relógio monotônico em milissegundos.
 export type Clock = () => number;
 
+// Diagnóstico de cada item, só em memória (F7b): nunca persistido nem enviado ao modelo. Separa a
+// falha técnica (pode virar TOOL_FAILURE na política) do erro do modelo (recusa de validação,
+// argumentos malformados, tool inexistente) e marca os argumentos que o Mastra reparou.
+export type ToolFailureKind = "TECHNICAL" | "MODEL_ERROR";
+export type ToolFailureDetail = "OUTCOME_FAILED" | "EXECUTE_EXCEPTION" | "VALIDATION_REFUSAL" | "MALFORMED_ARGUMENTS" | "UNKNOWN_TOOL";
+// Motivo da falha técnica das leituras (F6): UNAVAILABLE, a que persiste depois do retry; REJECTED,
+// resposta que o BFF não deveria provocar (4xx, corpo fora do contrato), sem retry.
+export type TechnicalReason = "UNAVAILABLE" | "REJECTED";
+
+export interface ToolDiagnostics {
+  failureKind?: ToolFailureKind;
+  detail?: ToolFailureDetail;
+  technicalReason?: TechnicalReason;
+  argumentsRepaired?: true;
+}
+
+// Outcome entregue pelo execute das tools do produto (runTool).
+export interface ExecuteOutcome {
+  status: ToolExecutionStatus;
+  detail?: "OUTCOME_FAILED" | "EXECUTE_EXCEPTION";
+  technicalReason?: TechnicalReason;
+}
+
+export interface RecordedTurnTools {
+  executions: ToolExecution[];
+  // Mesmo índice de executions.
+  diagnostics: ToolDiagnostics[];
+}
+
 type Loose = Record<string, unknown>;
 const loose = (value: unknown): Loose => (typeof value === "object" && value !== null ? (value as Loose) : {});
 const list = (value: unknown): unknown[] => (Array.isArray(value) ? value : []);
 const idOf = (value: unknown): string | undefined => (typeof value === "string" && value !== "" ? value : undefined);
 
 // O valor serializado em JSON, como no corpo da requisição.
-const asJson = (value: unknown): JsonValue => JSON.parse(JSON.stringify(value ?? null)) as JsonValue;
+export const asJson = (value: unknown): JsonValue => JSON.parse(JSON.stringify(value ?? null)) as JsonValue;
 
 // Chaves de objeto ordenadas em todos os níveis; arrays na ordem. O Mastra aplica essa ordenação ao
 // value dos resultados json antes de montar a requisição ao modelo (@mastra/core 1.81.0,
 // dist/to-prompt-BsDtVXrf.js:488-500, sortKeysDeep, aplicado em :554): o result do registro é o que
 // chegou ao modelo, com a mesma ordem de chaves.
-function sortKeysDeep(value: JsonValue): JsonValue {
+export function sortKeysDeep(value: JsonValue): JsonValue {
   if (Array.isArray(value)) return value.map(sortKeysDeep);
   if (value === null || typeof value !== "object") return value;
   const sorted: { [key: string]: JsonValue } = {};
@@ -87,6 +118,15 @@ function isValidationRefusal(value: unknown): boolean {
   );
 }
 
+const parsesAsJson = (text: string): boolean => {
+  try {
+    JSON.parse(text);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
 interface StepPart {
   type: "tool-call" | "tool-result";
   toolCallId: string;
@@ -102,17 +142,24 @@ interface HookSignal {
 
 export class ToolExecutionRecorder {
   readonly #clock: Clock;
+  // Nomes das tools registradas no Agent: separam a tool inexistente dos argumentos malformados sem
+  // depender do texto do Mastra. Sem a lista (testes do registro isolado), a parte tool-call sem input
+  // conta como argumentos malformados e a com input como tool inexistente.
+  readonly #toolNames: ReadonlySet<string> | undefined;
   readonly #steps: StepPart[][] = [];
   readonly #before = new Map<string, HookSignal>();
   readonly #after = new Map<string, HookSignal>();
   readonly #toolErrors = new Set<string>();
   readonly #entered = new Set<string>();
-  readonly #outcomes = new Map<string, ToolExecutionStatus>();
+  readonly #outcomes = new Map<string, ExecuteOutcome>();
+  // Texto bruto dos argumentos (argsTextDelta concatenados na ordem), só durante a instrumentação.
+  readonly #rawArguments = new Map<string, string>();
   // Anomalia vista num callback: guardada e lançada no finish, para não interferir no ciclo do Mastra.
   #fault: ToolInstrumentationReason | undefined;
 
-  constructor(clock: Clock = () => performance.now()) {
+  constructor(clock: Clock = () => performance.now(), toolNames?: readonly string[]) {
     this.#clock = clock;
+    this.#toolNames = toolNames === undefined ? undefined : new Set(toolNames);
   }
 
   // Chamados pelo execute das tools do produto.
@@ -120,8 +167,8 @@ export class ToolExecutionRecorder {
     this.#entered.add(toolCallId);
   }
 
-  executeOutcome(toolCallId: string, status: ToolExecutionStatus): void {
-    this.#outcomes.set(toolCallId, status);
+  executeOutcome(toolCallId: string, outcome: ToolExecutionStatus | ExecuteOutcome): void {
+    this.#outcomes.set(toolCallId, typeof outcome === "string" ? { status: outcome } : outcome);
   }
 
   // Opções do agent.generate da fase 1.
@@ -136,8 +183,15 @@ export class ToolExecutionRecorder {
 
   readonly onChunk = (chunk: unknown): void => {
     const c = loose(chunk);
+    const payload = loose(c["payload"]);
+    if (c["type"] === "tool-call-delta") {
+      const id = idOf(payload["toolCallId"]);
+      const delta = payload["argsTextDelta"];
+      if (id !== undefined && typeof delta === "string") this.#rawArguments.set(id, (this.#rawArguments.get(id) ?? "") + delta);
+      return;
+    }
     if (c["type"] !== "tool-error") return;
-    const id = idOf(loose(c["payload"])["toolCallId"]);
+    const id = idOf(payload["toolCallId"]);
     if (id === undefined) this.#fault ??= "UNMATCHED_SIGNAL";
     else this.#toolErrors.add(id);
   };
@@ -176,12 +230,17 @@ export class ToolExecutionRecorder {
     return Math.round(after.at - before.at);
   }
 
+  #isUnknownTool(name: string, input: unknown): boolean {
+    return this.#toolNames === undefined ? input !== undefined : !this.#toolNames.has(name);
+  }
+
   // Monta o registro depois do generate da fase 1. stepsInResult: result.steps.length, conferido com os
-  // onStepFinish recebidos.
-  finish(stepsInResult: number): ToolExecution[] {
+  // onStepFinish recebidos. Nunca é chamado depois de cancelamento (o turno já falhou por tempo).
+  finish(stepsInResult: number): RecordedTurnTools {
     if (this.#fault !== undefined) throw new ToolInstrumentationError(this.#fault);
     if (stepsInResult !== this.#steps.length) throw new ToolInstrumentationError("STEP_COUNT_MISMATCH");
     const executions: ToolExecution[] = [];
+    const diagnostics: ToolDiagnostics[] = [];
     const seen = new Set<string>();
     this.#steps.forEach((parts, stepIndex) => {
       for (const call of parts.filter((part) => part.type === "tool-call")) {
@@ -199,15 +258,33 @@ export class ToolExecutionRecorder {
         const errored = this.#toolErrors.has(id);
         const entered = this.#entered.has(id);
         const hooked = this.#before.has(id);
+        const raw = this.#rawArguments.get(id);
+        const diagnostic: ToolDiagnostics = {};
+        // Argumentos (decisão do autor, 2026-11-29): o objeto que o execute recebeu, reparado pelo Mastra
+        // se for o caso (argumentsRepaired); sem objeto (não reparável), o texto bruto do modelo, "" sem
+        // delta. O texto bruto não vira campo.
+        const args: JsonValue = call.input === undefined ? (raw ?? "") : asJson(call.input);
+        if (call.input !== undefined && raw !== undefined && !parsesAsJson(raw)) diagnostic.argumentsRepaired = true;
         let status: ToolExecutionStatus;
         let durationMs: number;
         let result: JsonValue;
         if (errored) {
-          // Exceção no execute (hooks e execute vistos) ou tool inexistente (nenhum dos dois).
           if (outputType !== "error-text" || typeof output["value"] !== "string") throw new ToolInstrumentationError("UNEXPECTED_OUTPUT");
-          if (hooked && entered) durationMs = this.#duration(id, call.toolName);
-          else if (!hooked && !entered && !this.#after.has(id)) durationMs = 0;
-          else throw new ToolInstrumentationError("INCOHERENT_SIGNALS");
+          if (hooked && entered) {
+            // Exceção que escapou do execute (tools sem a captura do T6: as sem efeito).
+            durationMs = this.#duration(id, call.toolName);
+            diagnostic.failureKind = "TECHNICAL";
+            diagnostic.detail = "EXECUTE_EXCEPTION";
+          } else if (!hooked && !entered && !this.#after.has(id)) {
+            durationMs = 0;
+            diagnostic.failureKind = "MODEL_ERROR";
+            const unknownTool = this.#isUnknownTool(call.toolName, call.input);
+            // Tool registrada, com argumentos lidos, sem hooks e com tool-error: sinais incoerentes.
+            if (!unknownTool && call.input !== undefined) throw new ToolInstrumentationError("INCOHERENT_SIGNALS");
+            diagnostic.detail = unknownTool ? "UNKNOWN_TOOL" : "MALFORMED_ARGUMENTS";
+          } else {
+            throw new ToolInstrumentationError("INCOHERENT_SIGNALS");
+          }
           status = "FAILED";
           result = output["value"];
         } else {
@@ -218,24 +295,23 @@ export class ToolExecutionRecorder {
             // Execute concluído: o outcome das funções da F5 e da F6 (ou SUCCESS das tools sem efeito).
             const outcome = this.#outcomes.get(id);
             if (outcome === undefined) throw new ToolInstrumentationError("INCOHERENT_SIGNALS");
-            status = outcome;
+            status = outcome.status;
+            if (status === "FAILED") {
+              diagnostic.failureKind = "TECHNICAL";
+              diagnostic.detail = outcome.detail ?? "OUTCOME_FAILED";
+              if (outcome.technicalReason !== undefined) diagnostic.technicalReason = outcome.technicalReason;
+            }
           } else if (isValidationRefusal(result)) {
             // Recusa de validação do Mastra: hooks vistos, execute não entrou, nenhum tool-error.
             status = "FAILED";
+            diagnostic.failureKind = "MODEL_ERROR";
+            diagnostic.detail = "VALIDATION_REFUSAL";
           } else {
             throw new ToolInstrumentationError("INCOHERENT_SIGNALS");
           }
         }
-        executions.push({
-          sequence: executions.length,
-          stepIndex,
-          name: call.toolName,
-          status,
-          durationMs,
-          origin: "MODEL",
-          args: asJson(call.input),
-          result,
-        });
+        executions.push({ sequence: executions.length, stepIndex, name: call.toolName, status, durationMs, origin: "MODEL", args, result });
+        diagnostics.push(diagnostic);
       }
       // Resultado sem tool-call no mesmo passo.
       if (parts.some((part) => part.type === "tool-result" && !seen.has(part.toolCallId))) {
@@ -246,6 +322,6 @@ export class ToolExecutionRecorder {
     for (const id of [...this.#before.keys(), ...this.#after.keys(), ...this.#toolErrors, ...this.#entered, ...this.#outcomes.keys()]) {
       if (!seen.has(id)) throw new ToolInstrumentationError("UNMATCHED_SIGNAL");
     }
-    return executions;
+    return { executions, diagnostics };
   }
 }

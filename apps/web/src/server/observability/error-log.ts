@@ -2,13 +2,18 @@
 // ticket-service, README §12 #22). Uma linha JSON no stderr só com campos permitidos e literais
 // fixos de quem chama. Nunca a mensagem do erro, o corpo da requisição nem o e-mail.
 
-export type ErrorLogContext = "login" | "logout" | "session" | "knowledge" | "tickets";
+export type ErrorLogContext = "login" | "logout" | "session" | "knowledge" | "tickets" | "agent";
 
 export interface ErrorLogRecord {
   event: "unexpected_error";
   context: ErrorLogContext;
   errorType: string;
   status?: number;
+  // Falhas do turno do agent (F7b): só literais fixos do código, nunca conteúdo.
+  failureClass?: string;
+  subcase?: string;
+  phase?: string;
+  step?: string;
 }
 
 export type ErrorLogger = (record: Omit<ErrorLogRecord, "event">) => void;

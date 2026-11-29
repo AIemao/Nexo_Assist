@@ -169,6 +169,7 @@ describe("leituras de chamados: listMyTickets e viewMyTicket", () => {
       expect(await executeViewMyTicket({ ticketId: TKT_X }, context, deps)).toStrictEqual({
         status: "FAILED",
         result: { available: false },
+        reason: "REJECTED",
       });
     });
 
@@ -249,7 +250,7 @@ describe("leituras de chamados: listMyTickets e viewMyTicket", () => {
 
     it.each(violations)("listagem, %s → FAILED", async (_label, summary) => {
       fake.script([{ status: 200, body: { tickets: [summary] } }]);
-      expect(await executeListMyTickets({}, context, deps)).toStrictEqual({ status: "FAILED", result: { available: false } });
+      expect(await executeListMyTickets({}, context, deps)).toStrictEqual({ status: "FAILED", result: { available: false }, reason: "REJECTED" });
       expectRejectedLog();
     });
 
@@ -258,6 +259,7 @@ describe("leituras de chamados: listMyTickets e viewMyTicket", () => {
       expect(await executeViewMyTicket({ ticketId: SEED_TICKET_IDS["TKT-A1"] }, context, deps)).toStrictEqual({
         status: "FAILED",
         result: { available: false },
+        reason: "REJECTED",
       });
       expectRejectedLog();
     });
@@ -278,7 +280,7 @@ describe("leituras de chamados: listMyTickets e viewMyTicket", () => {
 
     it("falha persistente → FAILED com { available: false } e exatamente 3 requisições", async () => {
       fake.script([{ status: 502 }]);
-      expect(await executeListMyTickets({}, context, deps)).toStrictEqual({ status: "FAILED", result: { available: false } });
+      expect(await executeListMyTickets({}, context, deps)).toStrictEqual({ status: "FAILED", result: { available: false }, reason: "UNAVAILABLE" });
       expect(fake.requests).toHaveLength(3);
     });
 
@@ -287,13 +289,14 @@ describe("leituras de chamados: listMyTickets e viewMyTicket", () => {
       expect(await executeViewMyTicket({ ticketId: TKT_X }, context, deps)).toStrictEqual({
         status: "FAILED",
         result: { available: false },
+        reason: "REJECTED",
       });
       expect(fake.requests).toHaveLength(1);
     });
 
     it("defeito do BFF (resposta fora do contrato) → FAILED, log só com evento, context e errorType, sem ids", async () => {
       fake.script([{ status: 200, body: { tickets: [{ id: SEED_TICKET_IDS["TKT-A1"] }] } }]);
-      expect(await executeListMyTickets({}, context, deps)).toStrictEqual({ status: "FAILED", result: { available: false } });
+      expect(await executeListMyTickets({}, context, deps)).toStrictEqual({ status: "FAILED", result: { available: false }, reason: "REJECTED" });
       expect(stderr).toHaveLength(1);
       expect(JSON.parse(stderr[0] ?? "{}")).toStrictEqual({
         event: "unexpected_error",

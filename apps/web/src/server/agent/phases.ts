@@ -3,12 +3,13 @@ import { AFFECTED_SCOPES, COMMITMENT_RISKS, MISSING_FIELDS, TICKET_CATEGORIES, W
 import { z } from "zod";
 import { CONFIDENCES, INTENTS } from "../../domain/interpretation";
 import { MODEL_SETTINGS, providerOptions } from "./model";
-import { ToolExecutionRecorder, type Clock, type JsonValue, type ToolExecution, type ToolExecutionStatus } from "./tool-executions";
+import { ToolExecutionRecorder, type Clock, type JsonValue, type ToolDiagnostics, type ToolExecution, type ToolExecutionStatus } from "./tool-executions";
 import { createTurnRequestContext, type TurnToolContext } from "./tools/turn-context";
 
 // Requisições das duas fases do turno (ADR-009, integração D1; nota de 2026-11-22, W8.1), como na V4:
 // fase 1 com as tools, maxSteps 5 e toolChoice "auto"; fase 2 sem tools, maxSteps 1 e saída estruturada
-// com errorStrategy "warn". A fase 2 devolve o texto bruto do modelo: validar e decidir é da F7b.
+// com errorStrategy "warn". A fase 2 devolve o texto bruto do modelo; a validação (JSON.parse e Zod) e
+// a D25 ficam no turno (turn.ts).
 
 export const PHASE1_MAX_STEPS = 5;
 export const PHASE2_MAX_STEPS = 1;
@@ -17,7 +18,10 @@ export const PHASE2_MAX_STEPS = 1;
 // Histórico (PW-7): mensagens persistidas e toolExecutions → mensagens do modelo, no formato do
 // toMessages da referência (history-cases.json, H1–H4): por turno do assistant com tool calls, uma
 // mensagem assistant só com as tool calls (ordem de sequence), uma mensagem tool com os resultados e o
-// texto final numa mensagem própria. Ids hist-<turno>-<chamada>, como na referência.
+// texto final numa mensagem própria. Ids hist-<turno>-<chamada>, como na referência. A execução CODE
+// da recuperação (D-8) entra como as do modelo. Execução sem result (nada chegou ao modelo: a busca CODE
+// que falhou, T8) é omitida. Argumentos que não eram objeto (texto bruto de argumentos malformados)
+// voltam como input {}, que é o que o Mastra enviou na requisição seguinte.
 
 export interface HistoryToolExecution {
   sequence: number;
@@ -31,23 +35,14 @@ export type HistoryTurn =
   | { role: "user"; content: string }
   | { role: "assistant"; content: string; toolExecutions?: readonly HistoryToolExecution[] };
 
-// Execução sem result: nada chegou ao modelo, e o histórico não pode representar uma tool call sem
-// resultado. Não ocorre nesta fatia (o registro sempre tem result); se ocorrer, é falha, não omissão.
-export class HistoryReconstructionError extends Error {
-  constructor() {
-    super("toolExecution sem result no histórico");
-    this.name = "HistoryReconstructionError";
-  }
-}
-
 // O que o modelo recebeu: JSON para objeto; texto quando o result é uma string (tool inexistente ou
-// exceção, error-text no Mastra).
-function modelOutputOf(execution: HistoryToolExecution) {
-  const { result } = execution;
-  if (result === undefined) throw new HistoryReconstructionError();
-  if (typeof result === "string") return { type: execution.status === "FAILED" ? "error-text" : "text", value: result };
+// argumentos malformados, error-text no Mastra).
+function modelOutputOf(result: JsonValue, status: ToolExecutionStatus) {
+  if (typeof result === "string") return { type: status === "FAILED" ? "error-text" : "text", value: result };
   return { type: "json", value: result };
 }
+
+const inputOf = (args: JsonValue) => (typeof args === "object" && args !== null && !Array.isArray(args) ? args : {});
 
 export function toMessages(history: readonly HistoryTurn[], input: string): unknown[] {
   const messages: unknown[] = [];
@@ -56,12 +51,14 @@ export function toMessages(history: readonly HistoryTurn[], input: string): unkn
       messages.push({ role: "user", content: turn.content });
       return;
     }
-    const executions = [...(turn.toolExecutions ?? [])].sort((a, b) => a.sequence - b.sequence);
+    const executions = [...(turn.toolExecutions ?? [])]
+      .filter((execution): execution is HistoryToolExecution & { result: JsonValue } => execution.result !== undefined)
+      .sort((a, b) => a.sequence - b.sequence);
     if (executions.length > 0) {
       const ids = executions.map((_, index) => `hist-${turnIndex}-${index}`);
       messages.push({
         role: "assistant",
-        content: executions.map((execution, index) => ({ type: "tool-call", toolCallId: ids[index], toolName: execution.name, input: execution.args })),
+        content: executions.map((execution, index) => ({ type: "tool-call", toolCallId: ids[index], toolName: execution.name, input: inputOf(execution.args) })),
       });
       messages.push({
         role: "tool",
@@ -69,7 +66,7 @@ export function toMessages(history: readonly HistoryTurn[], input: string): unkn
           type: "tool-result",
           toolCallId: ids[index],
           toolName: execution.name,
-          output: modelOutputOf(execution),
+          output: modelOutputOf(execution.result, execution.status),
         })),
       });
     }
@@ -122,26 +119,48 @@ export const interpretationSchema = z.strictObject({
   missingFields: z.array(z.enum(MISSING_FIELDS)),
 });
 
+export type Interpretation = z.infer<typeof interpretationSchema>;
+
 // ---------------------------------------------------------------------------
-// Execução das fases.
+// Execução das fases. O generate pode terminar cancelado (finishReason "aborted", sem exceção e sem
+// passos; mastra-lifecycle.test.ts): quem chama confere o sinal antes de usar o resultado.
 
 type GenerateInput = Parameters<Agent["generate"]>[0];
+
+// O que o turno usa do resultado do generate.
+export interface PhaseGeneration {
+  text: string;
+  finishReason: string | undefined;
+  steps: number;
+  responseMessages: unknown[];
+  error: unknown;
+}
+
+function generationOf(result: unknown): PhaseGeneration {
+  const r = (typeof result === "object" && result !== null ? result : {}) as Record<string, unknown>;
+  const response = (typeof r["response"] === "object" && r["response"] !== null ? r["response"] : {}) as Record<string, unknown>;
+  return {
+    text: typeof r["text"] === "string" ? r["text"] : "",
+    finishReason: typeof r["finishReason"] === "string" ? r["finishReason"] : undefined,
+    steps: Array.isArray(r["steps"]) ? r["steps"].length : 0,
+    responseMessages: Array.isArray(response["messages"]) ? [...response["messages"]] : [],
+    error: r["error"],
+  };
+}
 
 export interface Phase1Input {
   agent: Agent;
   messages: readonly unknown[];
   turn: Omit<TurnToolContext, "recorder">;
+  // Nomes das tools registradas (registro: tool inexistente × argumentos malformados).
+  toolNames?: readonly string[];
   clock?: Clock;
+  signal?: AbortSignal;
 }
 
-export interface Phase1Output {
-  text: string;
-  responseMessages: unknown[];
-  toolExecutions: ToolExecution[];
-}
-
-export async function runPhase1(input: Phase1Input): Promise<Phase1Output> {
-  const recorder = new ToolExecutionRecorder(input.clock);
+// Geração da fase 1 sem montar o registro: o turno só chama recorder.finish() se não houve cancelamento.
+export async function generatePhase1(input: Phase1Input): Promise<{ generation: PhaseGeneration; recorder: ToolExecutionRecorder }> {
+  const recorder = new ToolExecutionRecorder(input.clock, input.toolNames);
   const result = await input.agent.generate([...input.messages] as GenerateInput, {
     maxSteps: PHASE1_MAX_STEPS,
     toolChoice: "auto",
@@ -151,9 +170,22 @@ export async function runPhase1(input: Phase1Input): Promise<Phase1Output> {
     hooks: recorder.hooks,
     onChunk: recorder.onChunk,
     onStepFinish: recorder.onStepFinish,
+    ...(input.signal === undefined ? {} : { abortSignal: input.signal }),
   });
-  const toolExecutions = recorder.finish(result.steps.length);
-  return { text: result.text, responseMessages: [...(result.response?.messages ?? [])], toolExecutions };
+  return { generation: generationOf(result), recorder };
+}
+
+export interface Phase1Output {
+  text: string;
+  responseMessages: unknown[];
+  toolExecutions: ToolExecution[];
+  toolDiagnostics: ToolDiagnostics[];
+}
+
+export async function runPhase1(input: Phase1Input): Promise<Phase1Output> {
+  const { generation, recorder } = await generatePhase1(input);
+  const recorded = recorder.finish(generation.steps);
+  return { text: generation.text, responseMessages: generation.responseMessages, toolExecutions: recorded.executions, toolDiagnostics: recorded.diagnostics };
 }
 
 export interface Phase2Input {
@@ -161,14 +193,23 @@ export interface Phase2Input {
   // As mesmas mensagens da fase 1 (histórico e input do turno).
   messages: readonly unknown[];
   phase1ResponseMessages: readonly unknown[];
+  // Mensagens acrescentadas depois da transcrição filtrada (o par da busca CODE, na recuperação).
+  appended?: readonly unknown[];
+  signal?: AbortSignal;
 }
 
-export async function runPhase2(input: Phase2Input): Promise<{ text: string }> {
-  const result = await input.agent.generate([...input.messages, ...filterTranscript(input.phase1ResponseMessages)] as GenerateInput, {
+export async function generatePhase2(input: Phase2Input): Promise<PhaseGeneration> {
+  const messages = [...input.messages, ...filterTranscript(input.phase1ResponseMessages), ...(input.appended ?? [])];
+  const result = await input.agent.generate(messages as GenerateInput, {
     structuredOutput: { schema: interpretationSchema, errorStrategy: "warn" },
     modelSettings: { ...MODEL_SETTINGS },
     maxSteps: PHASE2_MAX_STEPS,
     providerOptions: providerOptions(),
+    ...(input.signal === undefined ? {} : { abortSignal: input.signal }),
   });
-  return { text: result.text };
+  return generationOf(result);
+}
+
+export async function runPhase2(input: Phase2Input): Promise<{ text: string }> {
+  return { text: (await generatePhase2(input)).text };
 }

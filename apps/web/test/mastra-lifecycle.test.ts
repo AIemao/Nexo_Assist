@@ -3,10 +3,13 @@
 // (beforeToolCall, afterToolCall, onChunk, onStepFinish, resultado do generate) e o que voltou ao
 // modelo na requisição seguinte. Não é código de produção; serve de base para a instrumentação de
 // toolExecutions e falha se uma atualização do Mastra mudar o ciclo.
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { Agent } from "@mastra/core/agent";
 import { createTool } from "@mastra/core/tools";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { z } from "zod";
+import { ToolExecutionRecorder } from "../src/server/agent/tool-executions";
 import projection from "./baseline/v4/projection.json";
 import { startFakeOllama, text, toolCalls, type FakeOllama, type ScriptedReply } from "./support/fake-ollama";
 
@@ -416,6 +419,224 @@ describe("ciclo de vida de uma tool call no Mastra (Ollama falso)", () => {
     expect(o.before.map((b) => b.toolCallId)).toStrictEqual(["A1", "C1", "D1"]);
     expect(o.entered).toStrictEqual(["A1", "C1", "D1"]);
     expect(o.toolMessages[1]?.map((m) => loose(m)["tool_call_id"])).toStrictEqual(["A1", "B1", "C1"]);
+  });
+});
+
+// F7b, rodada 1 (experimento): cenário 6, arguments da tool call que não são JSON válido. O corpo da
+// resposta do falso continua JSON válido; só a string tool_calls[].function.arguments fica inválida.
+// O Mastra recusa antes dos hooks e do execute (@mastra/core 1.81.0, dist/agent-DtdQ6un6.js:37535-37538).
+const emptyTool = createTool({
+  id: "emptyTool",
+  description: "schema vazio, como a listMyTickets",
+  inputSchema: z.strictObject({}),
+  execute: async (_input, context) => {
+    entered.push(toolCallIdOf(context));
+    return { items: [] };
+  },
+});
+
+async function observeRawArguments(toolName: "okTool" | "emptyTool", rawArguments: string) {
+  entered.length = 0;
+  fake.script([toolCalls(["A1", toolName, rawArguments]), text("fim")]);
+  const agent = new Agent({
+    id: "experimento",
+    name: "experimento",
+    instructions: "sistema",
+    model: { id: "ollama/qwen3:8b", url: fake.baseUrl },
+    tools: { okTool, emptyTool },
+  });
+  // O registro da F7a, alimentado pelos mesmos callbacks.
+  const recorder = new ToolExecutionRecorder(() => 0);
+  const hooks: string[] = [];
+  const chunks: { type: string; payload: Loose }[] = [];
+  const steps: Loose[][] = [];
+  const result = await agent.generate([{ role: "user", content: "oi" }], {
+    maxSteps: 5,
+    toolChoice: "auto",
+    modelSettings: { ...MODEL_SETTINGS },
+    providerOptions: PROVIDER_OPTIONS,
+    hooks: {
+      beforeToolCall: (call) => {
+        hooks.push(`before:${call.toolName}`);
+        recorder.hooks.beforeToolCall(call);
+      },
+      afterToolCall: (call) => {
+        hooks.push(`after:${call.toolName}`);
+        recorder.hooks.afterToolCall(call);
+      },
+    },
+    onChunk: (chunk) => {
+      const type = String(loose(chunk)["type"]);
+      if (type.startsWith("tool-")) chunks.push({ type, payload: payload(chunk) });
+      recorder.onChunk(chunk);
+    },
+    onStepFinish: (step) => {
+      steps.push(list(loose(step)["content"]).map(loose));
+      recorder.onStepFinish(step);
+    },
+  });
+  let recorded: unknown;
+  try {
+    recorded = recorder.finish(result.steps.length);
+  } catch (error) {
+    recorded = error;
+  }
+  return { result, hooks, chunks, steps, recorded, entered: [...entered] };
+}
+
+const INVALID_ARGUMENTS = (tool: string) =>
+  `Tool "${tool}" received invalid arguments — the provided JSON could not be parsed. Please provide valid JSON arguments.`;
+
+describe("6. arguments da tool call que não são JSON válido", () => {
+  it.each([
+    ["okTool", '{"q":"x"'],
+    ["okTool", "não é json"],
+    ["emptyTool", "{"],
+  ] as const)("%s com %j: sem hooks e sem execute, tool-error, e ao modelo volta {} e o texto do Mastra", async (toolName, raw) => {
+    const o = await observeRawArguments(toolName, raw);
+    // (1) O texto bruto saiu do falso como roteirizado, e o provider o recebeu inteiro (delta do stream).
+    const response = JSON.parse(fake.requests[0]?.rawResponse ?? "{}") as { choices: { message: { tool_calls: { function: { arguments: string } }[] } }[] };
+    expect(response.choices[0]?.message.tool_calls[0]?.function.arguments).toBe(raw);
+    expect(o.chunks.filter((c) => c.type === "tool-call-delta").map((c) => c.payload["argsTextDelta"])).toStrictEqual([raw]);
+    // (2) Mecanismos: nenhum hook; tool-call sem args e tool-error com Error comum (não ToolNotFoundError).
+    expect(o.hooks).toStrictEqual([]);
+    const call = o.chunks.find((c) => c.type === "tool-call");
+    expect(call?.payload).toMatchObject({ toolCallId: "A1", toolName });
+    expect(call?.payload["args"]).toBeUndefined();
+    const failure = o.chunks.find((c) => c.type === "tool-error");
+    expect(failure?.payload["error"]).toBeInstanceOf(Error);
+    expect(loose(failure?.payload["error"])["name"]).toBe("Error");
+    expect(errorMessage(failure?.payload["error"])).toBe(INVALID_ARGUMENTS(toolName));
+    expect(failure?.payload["args"]).toBeUndefined();
+    // onStepFinish: a parte tool-call sem input; a tool-result com input {} e error-text.
+    const [callPart, resultPart] = o.steps[0] ?? [];
+    expect(callPart).toMatchObject({ type: "tool-call", toolCallId: "A1", toolName });
+    expect(callPart?.["input"]).toBeUndefined();
+    expect(resultPart).toMatchObject({ type: "tool-result", toolCallId: "A1", input: {}, output: { type: "error-text", value: INVALID_ARGUMENTS(toolName) } });
+    // O Mastra escreve no console só toolCallId, toolName e o tamanho do texto (nunca o conteúdo):
+    // "Error converting tool call input to JSON { toolCallId, toolName, inputLength }".
+    // Resultado do generate: a tool call aparece, sem toolResult; o turno segue.
+    expect(list(o.result.toolCalls).map((c) => payload(c)["toolCallId"])).toStrictEqual(["A1"]);
+    expect(o.result.toolResults).toStrictEqual([]);
+    expect(o.result.steps).toHaveLength(2);
+    expect(o.result.text).toBe("fim");
+    // (5) O execute não roda.
+    expect(o.entered).toStrictEqual([]);
+    // (4) Na requisição seguinte: arguments trocado por "{}" e a mensagem tool com o texto do Mastra.
+    const messages = list(fake.requests[1]?.body["messages"]).map(loose);
+    expect(messages.slice(2)).toStrictEqual([
+      { role: "assistant", content: null, tool_calls: [{ id: "A1", type: "function", function: { name: toolName, arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "A1", content: INVALID_ARGUMENTS(toolName) },
+    ]);
+    // (3) Registro (ajuste da F7b, decisão do autor, 2026-11-29): FAILED, durationMs 0, args com o
+    // texto bruto do modelo (os argsTextDelta concatenados), MODEL_ERROR com MALFORMED_ARGUMENTS e
+    // result igual ao que chegou ao modelo. Não é erro de instrumentação.
+    expect(o.recorded).toStrictEqual({
+      executions: [{ sequence: 0, stepIndex: 0, name: toolName, status: "FAILED", durationMs: 0, origin: "MODEL", args: raw, result: INVALID_ARGUMENTS(toolName) }],
+      diagnostics: [{ failureKind: "MODEL_ERROR", detail: "MALFORMED_ARGUMENTS" }],
+    });
+  });
+
+  it("arguments vazio na tool de schema vazio: mesmo caminho, sem delta de texto", async () => {
+    const o = await observeRawArguments("emptyTool", "");
+    expect(o.chunks.filter((c) => c.type === "tool-call-delta")).toStrictEqual([]);
+    expect(o.hooks).toStrictEqual([]);
+    expect(o.entered).toStrictEqual([]);
+    expect(errorMessage(o.chunks.find((c) => c.type === "tool-error")?.payload["error"])).toBe(INVALID_ARGUMENTS("emptyTool"));
+    // Sem delta, args é a string vazia.
+    expect(o.recorded).toMatchObject({
+      executions: [{ name: "emptyTool", status: "FAILED", durationMs: 0, args: "" }],
+      diagnostics: [{ failureKind: "MODEL_ERROR", detail: "MALFORMED_ARGUMENTS" }],
+    });
+  });
+});
+
+// F7b, rodada 1 (experimento): cancelamento e falhas do provider, base da classificação das falhas do
+// turno. Agent mínimo, sem tools, uma chamada por teste.
+async function generateOnce(options: { signal?: AbortSignal; structured?: boolean; noErrorDefaults?: boolean; url?: string }) {
+  const agent = new Agent({
+    id: "experimento-falhas",
+    name: "experimento-falhas",
+    instructions: "sistema",
+    model: { id: "ollama/qwen3:8b", url: options.url ?? fake.baseUrl },
+    ...(options.noErrorDefaults === true ? { errorProcessorDefaults: false } : {}),
+  });
+  try {
+    const base = {
+      maxSteps: 1,
+      modelSettings: { ...MODEL_SETTINGS },
+      ...(options.signal === undefined ? {} : { abortSignal: options.signal }),
+    };
+    const messages = [{ role: "user" as const, content: "oi" }];
+    const result =
+      options.structured === true
+        ? await agent.generate(messages, { ...base, structuredOutput: { schema: z.strictObject({ a: z.string() }), errorStrategy: "warn" } })
+        : await agent.generate(messages, base);
+    return { thrown: undefined, result: { finishReason: result.finishReason, steps: result.steps, text: result.text } };
+  } catch (error) {
+    return { thrown: error, result: undefined };
+  }
+}
+
+describe("cancelamento e falhas do provider (F7b, rodada 1)", () => {
+  it.each([false, true])("prazo (AbortSignal.timeout), saída estruturada %s: sem exceção, finishReason aborted, sem passos", async (structured) => {
+    fake.script([{ kind: "delayed", ms: 1_000, reply: text('{"a":"x"}') }]);
+    const signal = AbortSignal.timeout(100);
+    const { thrown, result } = await generateOnce({ signal, structured });
+    expect(thrown).toBeUndefined();
+    expect(result?.finishReason).toBe("aborted");
+    expect(result?.steps).toStrictEqual([]);
+    expect(result?.text).toBe("");
+    expect(loose(signal.reason)["name"]).toBe("TimeoutError");
+  });
+
+  it("cancelamento por outra causa: o resultado é o mesmo; só o sinal distingue a causa", async () => {
+    fake.script([{ kind: "delayed", ms: 1_000, reply: text("fim") }]);
+    const deadline = AbortSignal.timeout(5_000);
+    const caller = new AbortController();
+    setTimeout(() => caller.abort(), 100);
+    const { thrown, result } = await generateOnce({ signal: AbortSignal.any([deadline, caller.signal]) });
+    expect(thrown).toBeUndefined();
+    expect(result?.finishReason).toBe("aborted");
+    expect(result?.steps).toStrictEqual([]);
+    expect(deadline.aborted).toBe(false);
+    expect(loose(caller.signal.reason)["name"]).toBe("AbortError");
+  });
+
+  // Espera cerca de 6 s (duas novas tentativas com 3 s entre elas): timeout próprio de 15 s.
+  it("HTTP 500 com os processadores de erro padrão do Agent: três requisições, apesar de maxRetries 0", { timeout: 15_000 }, async () => {
+    fake.script([{ kind: "http_error", status: 500 }, { kind: "http_error", status: 500 }, { kind: "http_error", status: 500 }]);
+    const { thrown } = await generateOnce({});
+    // StreamErrorRetryProcessor padrão (dist/agent-DtdQ6un6.js:2350-2372): maxRetries 2, 3 s entre elas.
+    expect(fake.requests).toHaveLength(3);
+    expect(loose(thrown)["name"]).toBe("AI_APICallError");
+    expect(loose(thrown)["statusCode"]).toBe(500);
+  });
+
+  it("HTTP 500 com errorProcessorDefaults false: uma requisição e a exceção do provider", async () => {
+    fake.script([{ kind: "http_error", status: 500 }]);
+    const { thrown } = await generateOnce({ noErrorDefaults: true });
+    expect(fake.requests).toHaveLength(1);
+    expect(loose(thrown)["name"]).toBe("AI_APICallError");
+    expect(loose(thrown)["statusCode"]).toBe(500);
+  });
+
+  it("conexão recusada com errorProcessorDefaults false: exceção do provider sem statusCode", async () => {
+    const probe = createServer();
+    await new Promise<void>((resolve) => probe.listen(0, "127.0.0.1", resolve));
+    const { port } = probe.address() as AddressInfo;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    const { thrown } = await generateOnce({ noErrorDefaults: true, url: `http://127.0.0.1:${port}/v1` });
+    expect(loose(thrown)["name"]).toBe("AI_APICallError");
+    expect(loose(thrown)["statusCode"]).toBeUndefined();
+    expect(errorMessage(thrown)).toMatch(/^Cannot connect to API: connect ECONNREFUSED/);
+  });
+
+  it("fase 2 com cercas de código: o texto bruto vem com as cercas (o JSON.parse dele falha)", async () => {
+    fake.script([text('```json\n{"a":"x"}\n```')]);
+    const { result } = await generateOnce({ structured: true, noErrorDefaults: true });
+    expect(result?.text).toBe('```json\n{"a":"x"}\n```');
+    expect(() => JSON.parse(result?.text ?? "")).toThrow(SyntaxError);
   });
 });
 

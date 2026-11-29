@@ -31,9 +31,18 @@ export interface ListedTicket {
   isOverdue: boolean | null;
 }
 
+// Motivo da falha técnica, só para o código (F7b): UNAVAILABLE, a falha que persiste depois do retry
+// (5xx, timeout, conexão) ou qualquer outra exceção capturada aqui; REJECTED, resposta que o BFF não
+// deveria provocar (4xx, 404 com outro código, corpo fora do contrato), sem retry. Ao modelo vai só o
+// result, igual nos dois casos.
+export type TicketReadFailureReason = "UNAVAILABLE" | "REJECTED";
+
+export const failureReasonOf = (error: unknown): TicketReadFailureReason =>
+  error instanceof TicketServiceRejectedError ? "REJECTED" : "UNAVAILABLE";
+
 export type ListMyTicketsOutcome =
   | { status: "SUCCESS"; result: { tickets: ListedTicket[] }; meta: { ticketIds: string[] } }
-  | { status: "FAILED"; result: { available: false } };
+  | { status: "FAILED"; result: { available: false }; reason: TicketReadFailureReason };
 
 export async function executeListMyTickets(
   _args: ListMyTicketsArgs,
@@ -59,6 +68,6 @@ export async function executeListMyTickets(
     return { status: "SUCCESS", result: { tickets }, meta: { ticketIds: tickets.map((t) => t.id) } };
   } catch (error) {
     deps.logError({ context: "tickets", errorType: errorTypeOf(error) });
-    return { status: "FAILED", result: { available: false } };
+    return { status: "FAILED", result: { available: false }, reason: failureReasonOf(error) };
   }
 }
