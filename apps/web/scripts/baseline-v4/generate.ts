@@ -18,15 +18,22 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-
-type Loose = Record<string, unknown>;
-type ToolCallSpec = [id: string, name: string, args: unknown];
-
-interface SeenRequest {
-  url: string;
-  method: string;
-  body: Loose;
-}
+// Canonicalização, projeção e descrição de estrutura: módulo compartilhado com os testes (F7a).
+import {
+  EXCLUSIONS,
+  PLACEHOLDER,
+  canonicalText,
+  describe,
+  describeAll,
+  isLoose,
+  projectRequests,
+  ERROR_VARIANTS,
+  VARIANTS,
+  toolResultInBody,
+  type Loose,
+  type SeenRequest,
+  type ToolCallSpec,
+} from "./shared.ts";
 
 interface TagModules {
   runAttempt(input: Loose, attempt: number): Promise<{ record: unknown; error: unknown }>;
@@ -45,7 +52,6 @@ const SPIKE_PATH = "spikes/llm-model";
 const MODEL = { id: "ollama/qwen3:8b", url: "http://localhost:11434/v1" };
 const MODEL_LABEL = "ollama qwen3:8b";
 const ALLOWED_HOSTS = ["localhost:11434"];
-const PLACEHOLDER = "<EXCLUIDO>";
 // Interpretação válida no schema da fase 2 (interpretationSchema da V1, usado pela V4).
 const VALID_INTERPRETATION = JSON.stringify({ intent: "ANSWER_KB", confidence: "HIGH", entities: {}, missingFields: [] });
 
@@ -70,25 +76,6 @@ const COPIED_TEXTS = [
 
 function fail(message: string): never {
   throw new Error(message);
-}
-
-function isLoose(value: unknown): value is Loose {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-// JSON canônico: chaves de objeto ordenadas; ordem dos arrays preservada (W8.1).
-function canonical(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(canonical);
-  if (isLoose(value)) {
-    const sorted: Loose = {};
-    for (const key of Object.keys(value).sort()) sorted[key] = canonical(value[key]);
-    return sorted;
-  }
-  return value;
-}
-
-function canonicalText(value: unknown): string {
-  return `${JSON.stringify(canonical(value), null, 2)}\n`;
 }
 
 function sha256(bytes: Buffer | string): string {
@@ -169,72 +156,6 @@ async function capture(tag: TagModules, calls: ToolCallSpec[]): Promise<SeenRequ
 // ---------------------------------------------------------------------------
 // a) Projeção da requisição (PW-2).
 
-const EXCLUSIONS = [
-  { path: '$.messages[1:][?role=="user"].content', reason: "texto do turno" },
-  { path: '$.messages[1:][?role=="assistant"].content', reason: "texto do turno, gerado pelo modelo" },
-  { path: "$.messages[*].tool_calls[*].id", reason: "id gerado a cada execução" },
-  { path: "$.messages[*].tool_call_id", reason: "id gerado a cada execução" },
-  {
-    path: "$.messages[*].tool_calls[*].function.arguments",
-    reason: "conteúdo do turno; a estrutura é coberta pelo schema da tool",
-  },
-  {
-    path: '$.messages[?role=="tool"].content',
-    reason: "resultado da tool; a estrutura é coberta por results-descriptor.json",
-  },
-];
-
-function project(body: Loose): { body: Loose; excluded: string[] } {
-  const copy: unknown = structuredClone(body);
-  if (!isLoose(copy)) fail("corpo da requisição não é um objeto");
-  const excluded: string[] = [];
-  const messages = copy["messages"];
-  if (!Array.isArray(messages)) fail("corpo sem messages");
-  messages.forEach((message: unknown, index) => {
-    if (!isLoose(message)) fail(`mensagem ${index} não é um objeto`);
-    const role = message["role"];
-    const exclude = (key: string) => {
-      if (key in message) {
-        message[key] = PLACEHOLDER;
-        excluded.push(`$.messages[${index}].${key}`);
-      }
-    };
-    if (index >= 1 && (role === "user" || role === "assistant" || role === "tool")) exclude("content");
-    exclude("tool_call_id");
-    const toolCalls = message["tool_calls"];
-    if (Array.isArray(toolCalls)) {
-      toolCalls.forEach((call: unknown, callIndex) => {
-        if (!isLoose(call)) fail(`tool_calls[${callIndex}] não é um objeto`);
-        if ("id" in call) {
-          call["id"] = PLACEHOLDER;
-          excluded.push(`$.messages[${index}].tool_calls[${callIndex}].id`);
-        }
-        const fn = call["function"];
-        if (isLoose(fn) && "arguments" in fn) {
-          fn["arguments"] = PLACEHOLDER;
-          excluded.push(`$.messages[${index}].tool_calls[${callIndex}].function.arguments`);
-        }
-      });
-    }
-  });
-  return { body: copy, excluded };
-}
-
-const REQUEST_LABELS = ["fase1-antes-da-tool", "fase1-depois-da-tool", "fase2"];
-
-function projectRequests(requests: SeenRequest[]) {
-  return requests.map((request, index) => {
-    const { body, excluded } = project(request.body);
-    return {
-      label: REQUEST_LABELS[index],
-      method: request.method,
-      path: new URL(request.url).pathname,
-      excludedPaths: excluded,
-      body,
-    };
-  });
-}
-
 async function buildProjection(tag: TagModules) {
   const calls: ToolCallSpec[] = [["S1", "searchArticles", { query: "x" }]];
   const first = projectRequests(await capture(tag, calls));
@@ -256,164 +177,12 @@ async function buildProjection(tag: TagModules) {
 // ---------------------------------------------------------------------------
 // b) Estrutura dos resultados que chegaram ao modelo (W8.1; plano T6).
 
-type Presence = "required" | "optional";
-interface FieldEntry {
-  path: string;
-  types: string[];
-  presence: Presence;
-}
-
-function typeOf(value: unknown): string {
-  if (value === null) return "null";
-  if (Array.isArray(value)) return "array";
-  return typeof value;
-}
-
-// Estrutura de um valor: para cada caminho, os tipos vistos e se a chave está em todos os objetos
-// que têm o pai (required) ou falta em algum (optional). Itens de array: "[]". Nunca os valores.
-function describe(value: unknown): FieldEntry[] {
-  const seen = new Map<string, { types: Set<string>; present: number; parents: number }>();
-  const note = (path: string, types: string[], present: boolean) => {
-    const entry = seen.get(path) ?? { types: new Set<string>(), present: 0, parents: 0 };
-    for (const type of types) entry.types.add(type);
-    entry.parents += 1;
-    if (present) entry.present += 1;
-    seen.set(path, entry);
-  };
-  const walk = (node: unknown, path: string) => {
-    if (Array.isArray(node)) {
-      for (const item of node) {
-        note(`${path}[]`, [typeOf(item)], true);
-        walk(item, `${path}[]`);
-      }
-    } else if (isLoose(node)) {
-      for (const [key, child] of Object.entries(node)) {
-        note(`${path}.${key}`, [typeOf(child)], true);
-        walk(child, `${path}.${key}`);
-      }
-    }
-  };
-  // Chaves ausentes em parte dos objetos de um mesmo array: optional.
-  const keysByParent = new Map<string, { keys: Set<string>; objects: Loose[] }>();
-  const collect = (node: unknown, path: string) => {
-    if (Array.isArray(node)) {
-      for (const item of node) collect(item, `${path}[]`);
-    } else if (isLoose(node)) {
-      const group = keysByParent.get(path) ?? { keys: new Set<string>(), objects: [] };
-      for (const key of Object.keys(node)) group.keys.add(key);
-      group.objects.push(node);
-      keysByParent.set(path, group);
-      for (const [key, child] of Object.entries(node)) collect(child, `${path}.${key}`);
-    }
-  };
-  note("$", [typeOf(value)], true);
-  walk(value, "$");
-  collect(value, "$");
-  for (const [parent, group] of keysByParent) {
-    for (const key of group.keys) {
-      const missing = group.objects.filter((object) => !(key in object)).length;
-      const entry = seen.get(`${parent}.${key}`);
-      if (entry !== undefined) entry.parents += missing;
-    }
-  }
-  return [...seen.entries()]
-    .map(([path, entry]) => ({
-      path,
-      types: [...entry.types].sort(),
-      presence: entry.present === entry.parents ? ("required" as const) : ("optional" as const),
-    }))
-    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-}
-
-interface Variant {
-  tool: string;
-  variant: string;
-  call: ToolCallSpec;
-  produces: string;
-}
-
-const PROPOSE_ARGS = {
-  title: "t",
-  description: "d",
-  type: "REQ",
-  category: "HARDWARE",
-  impactAssessment: { affectedScope: "SELF", workImpact: "NONE", commitmentRisk: "NO" },
-};
-
-const VARIANTS: Variant[] = [
-  {
-    tool: "searchArticles",
-    variant: "lista-vazia",
-    call: ["R1", "searchArticles", { query: "x" }],
-    produces: "consulta sem palavra-chave de nenhum artigo",
-  },
-  {
-    tool: "searchArticles",
-    variant: "artigo-sem-applicability",
-    call: ["R2", "searchArticles", { query: "horario" }],
-    produces: "consulta com palavra-chave do artigo de horário (sem applicability na fixture)",
-  },
-  {
-    tool: "searchArticles",
-    variant: "artigo-com-applicability",
-    call: ["R3", "searchArticles", { query: "vpn 809" }],
-    produces: "consulta com palavra-chave do artigo de VPN (com applicability na fixture)",
-  },
-  {
-    tool: "listMyTickets",
-    variant: "fixtures",
-    call: ["R4", "listMyTickets", {}],
-    produces: "chamados da sessão nas fixtures da tag",
-  },
-  {
-    tool: "proposeTicketDraft",
-    variant: "constante",
-    call: ["R5", "proposeTicketDraft", PROPOSE_ARGS],
-    produces: "rascunho válido; o execute devolve resultado constante",
-  },
-  {
-    tool: "requestHandoff",
-    variant: "constante",
-    call: ["R6", "requestHandoff", {}],
-    produces: "pedido sem motivo; o execute devolve resultado constante",
-  },
-  {
-    tool: "searchArticles",
-    variant: "recusa-de-validacao-do-mastra",
-    call: ["R7", "searchArticles", { query: "" }],
-    produces: "argumento inválido (query vazia, min(1)): o Mastra recusa antes do execute",
-  },
-  {
-    tool: "inventada",
-    variant: "tool-inexistente",
-    call: ["R8", "inventada", {}],
-    produces: "nome de tool que não existe no Agent",
-  },
-];
-
-// O resultado como chegou ao modelo: a mensagem tool da requisição seguinte à tool call.
-function toolResultInBody(requests: SeenRequest[], callId: string): { encoding: "json" | "text"; value: unknown } {
-  const messages = requests[1]?.body["messages"];
-  if (!Array.isArray(messages)) fail("segunda requisição sem messages");
-  const message = messages.find((m: unknown) => isLoose(m) && m["role"] === "tool" && m["tool_call_id"] === callId);
-  if (!isLoose(message)) fail(`mensagem tool de ${callId} não encontrada no corpo da segunda requisição`);
-  const content = message["content"];
-  if (typeof content !== "string") fail(`conteúdo da mensagem tool de ${callId} não é texto`);
-  try {
-    return { encoding: "json", value: JSON.parse(content) };
-  } catch {
-    return { encoding: "text", value: content };
-  }
-}
-
-// Variantes que são o resultado do execute da tool; as demais vêm do Mastra (recusa e inexistente).
-const ERROR_VARIANTS = new Set(["recusa-de-validacao-do-mastra", "tool-inexistente"]);
-
 async function buildResultsDescriptor(tag: TagModules) {
   const variants = [];
   const valuesByTool = new Map<string, unknown[]>();
   for (const variant of VARIANTS) {
-    const result = toolResultInBody(await capture(tag, [variant.call]), variant.call[0]);
+    // O resultado como chegou ao modelo: a mensagem tool da requisição seguinte à tool call.
+    const result = toolResultInBody((await capture(tag, [variant.call]))[1]?.body, variant.call[0]);
     variants.push({
       tool: variant.tool,
       variant: variant.variant,
@@ -426,14 +195,7 @@ async function buildResultsDescriptor(tag: TagModules) {
     }
   }
   // Agregado por tool, sobre as variantes do execute: um campo ausente em alguma variante é optional.
-  const byTool = Object.fromEntries(
-    [...valuesByTool.entries()].map(([tool, values]) => [
-      tool,
-      describe(values)
-        .filter((field) => field.path !== "$")
-        .map((field) => ({ ...field, path: field.path.replace(/^\$\[\]/, "$") })),
-    ]),
-  );
+  const byTool = Object.fromEntries([...valuesByTool.entries()].map(([tool, values]) => [tool, describeAll(values)]));
   return {
     description:
       "Estrutura dos resultados das tools que chegaram ao modelo na V4 (ADR-009, nota de 2026-11-22, W8.1; plano T6). Extraída do conteúdo da mensagem tool na requisição seguinte à tool call, em execuções do runAttempt da V4 com respostas roteirizadas. Só estrutura: caminho, tipos (\"null\" é tipo) e presença (required = em todos os objetos que têm o pai; optional = ausente em algum). Nunca os valores das fixtures.",
@@ -607,6 +369,15 @@ function buildHistoryCases(tag: TagModules) {
 
 // ---------------------------------------------------------------------------
 
+// generatedOn do manifest.json existente. Sem manifesto (primeira geração), a data de hoje.
+function previousGeneratedOn(): string {
+  const path = join(outDir, "manifest.json");
+  if (!existsSync(path)) return new Date().toISOString().slice(0, 10);
+  const manifest: unknown = JSON.parse(readFileSync(path, "utf8"));
+  const value = isLoose(manifest) ? manifest["generatedOn"] : undefined;
+  return typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : fail("manifest.json existente sem generatedOn válido");
+}
+
 async function main(): Promise<void> {
   const argument = process.argv[2];
   if (argument === undefined) fail("uso: node scripts/baseline-v4/generate.ts <cópia da tag>/spikes/llm-model");
@@ -653,7 +424,8 @@ async function main(): Promise<void> {
     ),
     copiedTexts: texts,
     generator: "scripts/baseline-v4/generate.ts",
-    generatedOn: new Date().toISOString().slice(0, 10),
+    // Data da geração original, preservada: rodar de novo prova os bytes sem mudar a data (F7a).
+    generatedOn: previousGeneratedOn(),
   };
   writeFileSync(join(outDir, "manifest.json"), canonicalText(manifest));
   console.log(`[baseline] artefatos escritos em ${relative(repoRoot, outDir)} e textos em ${relative(repoRoot, textsDir)}`);

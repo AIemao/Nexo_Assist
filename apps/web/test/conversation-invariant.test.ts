@@ -21,7 +21,11 @@ function sequentialIds(prefix: string): IdGenerator {
   return { generate: () => `${prefix}-${++n}` };
 }
 
-describe("invariante 17: uma conversa não encerrada por funcionário (DM v2.19; plano T5)", () => {
+// O migrate deploy num processo filho e a espera pelo lock passam dos 5 s padrão do Vitest com a
+// suíte inteira em paralelo (F7a: mais arquivos de teste com o @mastra/core).
+const SUITE_TIMEOUT_MS = 30_000;
+
+describe("invariante 17: uma conversa não encerrada por funcionário (DM v2.19; plano T5)", { timeout: SUITE_TIMEOUT_MS }, () => {
   let database: TestDatabase;
 
   beforeEach(() => {
