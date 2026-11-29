@@ -18,10 +18,15 @@ const manifest = manifestSchema.parse(
 );
 
 describe("extensões do contrato do agent", () => {
-  it("o manifesto registra a versão do contrato e o arquivo da viewMyTicket", () => {
+  it("o manifesto registra a versão do contrato, a allowlist (F7a) e o arquivo da viewMyTicket", () => {
     expect(manifest.agentContractVersion).toBe(AGENT_CONTRACT_VERSION);
     expect(AGENT_CONTRACT_VERSION).toBe("nexo-agent-contract-v1");
-    expect(Object.keys(manifest.files)).toStrictEqual(["src/server/agent/extensions/view-my-ticket.ts"]);
+    expect(Object.keys(manifest.files)).toStrictEqual([
+      "src/server/agent/extensions/allowlist.json",
+      "src/server/agent/extensions/view-my-ticket.ts",
+    ]);
+    // O hash da viewMyTicket não muda na F7a.
+    expect(manifest.files["src/server/agent/extensions/view-my-ticket.ts"]?.sha256).toBe("43ad892b2fb52c7fc2d5e54619054ee80261e151c2eceeb2f9df5788916485ed");
   });
 
   it.each(Object.entries(manifest.files))("SHA-256 de %s igual ao do manifesto", (path, entry) => {

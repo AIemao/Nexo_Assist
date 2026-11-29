@@ -1,0 +1,91 @@
+{
+  "agentContractVersion": "nexo-agent-contract-v1",
+  "description": "Allowlist da W8.3 (ADR-009, nota de 2026-11-27): diferenças autorizadas entre o que o modelo vê no produto e a referência da V4 (test/baseline/v4/). Uma entrada por diferença: projection (caminho exato na projeção dos corpos do caso C1) ou result (tool, variante e caminho na estrutura do resultado; sem caminho, a variante inteira; sem variante, a tool inteira). O teste de equivalência falha com diferença sem entrada e com entrada sem diferença.",
+  "deviations": {
+    "D-1": "viewMyTicket: tool nova (descrição, schema e resultado), registrada depois das quatro tools da V4.",
+    "D-2": "listMyTickets: currentDueAt e isOverdue no resultado, como o ticket-service os entrega; ids persistidos (INC-n).",
+    "D-3": "searchArticles: busca por título, conteúdo e palavras-chave (ADR-003), em vez de só palavras-chave.",
+    "D-4": "searchArticles: filtro determinístico de aplicabilidade antes do resultado.",
+    "D-5": "proposeTicketDraft: resultado de recusa sem efeito (PW-9).",
+    "D-6": "requestHandoff: resultado de recusa sem efeito (PW-9).",
+    "D-7": "D-7 — Aprovado em 2026-11-27. Para as tools preexistentes `searchArticles` e `listMyTickets`, o produto introduz `{ available: false }` como resultado de falha técnica. Essa variante não possui equivalente na linha de base V4. A `viewMyTicket` não integra este desvio, pois sua superfície é inteiramente nova e está coberta pelo D-1."
+  },
+  "entries": [
+    {
+      "deviation": "D-1",
+      "surface": "projection",
+      "path": "$.requests[0].body.tools[4]",
+      "justification": "Fase 1, antes da tool: a viewMyTicket entra no fim da lista de tools; as quatro da V4 mantêm as posições 0 a 3."
+    },
+    {
+      "deviation": "D-1",
+      "surface": "projection",
+      "path": "$.requests[1].body.tools[4]",
+      "justification": "Fase 1, depois da tool: a mesma lista de tools da requisição anterior."
+    },
+    {
+      "deviation": "D-1",
+      "surface": "result",
+      "tool": "viewMyTicket",
+      "justification": "Tool sem equivalente na V4: resultados encontrado, negação constante { found: false } e { available: false } (superfície nova, PW-8)."
+    },
+    {
+      "deviation": "D-2",
+      "surface": "result",
+      "tool": "listMyTickets",
+      "variant": "fixtures",
+      "path": "$.tickets[].currentDueAt",
+      "justification": "Prazo vigente do chamado, como o ticket-service o entrega (PW-3)."
+    },
+    {
+      "deviation": "D-2",
+      "surface": "result",
+      "tool": "listMyTickets",
+      "variant": "fixtures",
+      "path": "$.tickets[].isOverdue",
+      "justification": "Atraso do chamado (true, false ou null quando resolvido), como o ticket-service o entrega (PW-3)."
+    },
+    {
+      "deviation": "D-3",
+      "surface": "result",
+      "tool": "searchArticles",
+      "variant": "sonda-titulo",
+      "justification": "Consulta com um termo só do título (\"service\"): a V4 casa só palavras-chave e devolveria a lista vazia; o produto busca também no título e no conteúdo e devolve o artigo."
+    },
+    {
+      "deviation": "D-4",
+      "surface": "result",
+      "tool": "searchArticles",
+      "variant": "artigo-com-applicability",
+      "justification": "A consulta da variante da V4 (\"vpn 809\") sem sistema operacional na conversa: o filtro de aplicabilidade rejeita o artigo de VPN (Windows 10) e o resultado é a lista vazia."
+    },
+    {
+      "deviation": "D-5",
+      "surface": "result",
+      "tool": "proposeTicketDraft",
+      "variant": "constante",
+      "justification": "{ accepted: false, reason: \"PROPOSAL_NOT_AVAILABLE\" } no lugar do rascunho simulado da V4: nenhum efeito (PW-9)."
+    },
+    {
+      "deviation": "D-6",
+      "surface": "result",
+      "tool": "requestHandoff",
+      "variant": "constante",
+      "justification": "{ accepted: false, reason: \"HANDOFF_NOT_AVAILABLE\" } no lugar da transferência simulada da V4: nenhum efeito (PW-9)."
+    },
+    {
+      "deviation": "D-7",
+      "surface": "result",
+      "tool": "searchArticles",
+      "variant": "indisponivel",
+      "justification": "Falha técnica da busca: { available: false }, sem artigos parciais."
+    },
+    {
+      "deviation": "D-7",
+      "surface": "result",
+      "tool": "listMyTickets",
+      "variant": "indisponivel",
+      "justification": "Falha técnica da leitura depois das tentativas: { available: false }."
+    }
+  ]
+}

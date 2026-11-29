@@ -74,6 +74,27 @@ São contratos do Bloco 4. O Bloco 4 precisa implementá-las e validá-las antes
 - **Como regenerar:** exportar `spikes/llm-model` da tag com `git archive` para um diretório fora do repositório, rodar `npm ci` nessa cópia (lockfile da tag) e, em `apps/web`, rodar `node scripts/baseline-v4/generate.ts <cópia>/spikes/llm-model`. O gerador confere a cópia contra os blobs da tag, roda o código da tag só a partir da cópia (W8.2), sem rede (respostas roteirizadas com o `withHttp` da tag), e para se houver campo dinâmico fora da lista de exclusão. Duas execuções e duas cópias produziram os mesmos bytes.
 - **Conferência:** `apps/web/test/baseline-v4.test.ts` confere os SHA-256 contra o manifesto, sem git e sem rede, e a regra do DM v2.19 §3.12 nos casos H3 e H4. Os arquivos da referência ficam sem conversão de fim de linha (`.gitattributes`). A comparação com o produto é da F7.
 
+**Atualização (2026-11-27, allowlist da W8.3 fechada na F7a).** Nota posterior à decisão; as notas acima não mudam. Decisões do autor (2026-11-27). Na F7a do plano do web, o produto foi comparado com a referência da W8.1:
+
+- **Allowlist fechada:** `apps/web/src/server/agent/extensions/allowlist.json` (SHA-256 `a0c3db38a78543fa457a5668fc2011c5e1f3e5e6800fb64701d20166a3feee04`, registrado no `manifest.json` das extensões). Lista final:
+  - D-1: `viewMyTicket`, tool nova (descrição, schema e resultado), registrada depois das quatro tools da V4;
+  - D-2: `listMyTickets`, `currentDueAt` e `isOverdue` no resultado; ids persistidos (`INC-n`);
+  - D-3: `searchArticles`, busca por título, conteúdo e palavras-chave (ADR-003);
+  - D-4: `searchArticles`, filtro determinístico de aplicabilidade antes do resultado;
+  - D-5: `proposeTicketDraft`, resultado de recusa sem efeito (PW-9);
+  - D-6: `requestHandoff`, resultado de recusa sem efeito (PW-9);
+  - D-7 — Aprovado em 2026-11-27. Para as tools preexistentes `searchArticles` e `listMyTickets`, o produto introduz `{ available: false }` como resultado de falha técnica. Essa variante não possui equivalente na linha de base V4. A `viewMyTicket` não integra este desvio, pois sua superfície é inteiramente nova e está coberta pelo D-1.
+- **Comparação:** `apps/web/test/agent-equivalence.test.ts` captura os três corpos do caso C1, projeta com o módulo compartilhado com o gerador (`apps/web/scripts/baseline-v4/shared.ts`) e compara com a referência, além das estruturas dos resultados por variante e dos casos H1–H4 e F1–F5. O teste falha com diferença sem entrada e com entrada sem diferença.
+- **Superfície congelada:** a superfície estática do Agent (prompt, tools, descrições, schemas, parâmetros de inferência e saída estruturada da fase 2) fica congelada em `nexo-agent-contract-v1`. A mudança condicional da projeção na F7b (recuperação da busca com `origin: CODE`, AF D25) exige desvio novo, com evidência, teste e versão nova do contrato do agent.
+- **Modelo falso nos testes:** servidor HTTP local (Ollama falso em `127.0.0.1`, porta 0), pelo caminho real do Mastra até `/v1/chat/completions`, com o `globalThis.fetch` intacto. Motivo: o provider compatível com OpenAI empacotado no `@mastra/core` 1.81.0 não aceita `fetch` injetado. O `OpenAICompatibleConfig` não tem `fetch` (`dist/llm/model/shared.types.d.ts:24-29`), o roteador cria o provider sem repassar `fetch` (`dist/llm-CSHDOVui.js:8919`) e o `postToApi` usa o `globalThis.fetch` (`dist/llm-CSHDOVui.js:1031` e `:1059`).
+- **Convenções do `toolExecutions`** (DM v2.19 §3.12):
+  - `sequence` com base 0, global ao turno; `stepIndex` com base 0, a posição do passo entre todos os passos concluídos, inclusive os sem tool call;
+  - `durationMs` de `beforeToolCall` a `afterToolCall`, por relógio injetável e monotônico, medido também na recusa de validação; tool inexistente com `durationMs` 0;
+  - correlação sempre por `toolCallId`, nunca pela ordem dos callbacks;
+  - `result` é o que chegou ao modelo: na exceção e na tool inexistente, a string exata; nos resultados JSON, com as chaves na ordem em que o Mastra as envia (ordenadas em todos os níveis, `dist/to-prompt-BsDtVXrf.js:488-500` e `:554`);
+  - instrumentação incompleta ou incoerente lança um erro tipado, nunca vira `SUCCESS`; a F7b trata esse erro como falha do turno.
+- **Pendência (plano T6):** numa exceção não prevista no `execute`, a mensagem crua da exceção chega ao modelo e fica no `result`. As funções da F5 e da F6 capturam as falhas previstas. O risco fica registrado e é tratado depois.
+
 ## Alternativas consideradas
 
 ### A. `qwen3:4b-instruct` (Ollama local)
