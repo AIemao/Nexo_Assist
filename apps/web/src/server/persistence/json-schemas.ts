@@ -1,6 +1,7 @@
 import { AFFECTED_SCOPES, COMMITMENT_RISKS, TICKET_CATEGORIES, TICKET_TYPES, WORK_IMPACTS } from "@nexo/contracts";
 import { z } from "zod";
 import { MESSAGE_ATTACHMENT_KINDS } from "../../domain/conversation";
+import { APPLIED_RULE_IDS, EVIDENCE_TYPES, isBlock4Pair, POLICY_OUTCOMES, POLICY_REASON_CODES } from "../../domain/policy";
 
 // Colunas JSON do web, validadas por Zod na gravação e na leitura (plano T4): o Prisma não valida
 // o conteúdo de uma coluna Json (lição do ADR-008 sobre escrita fora do Prisma).
@@ -27,5 +28,35 @@ export const attachmentsSchema = z.array(
   z.strictObject({
     kind: z.enum(MESSAGE_ATTACHMENT_KINDS),
     refId: z.string().min(1),
+  }),
+);
+
+// DM §3.12, DecisionRecord: documentos Json validados na gravação e na leitura (plano T4; F7c).
+// interpretation: o mesmo schema estrito da fase 2 (src/domain/interpretation.ts), com o intent dentro.
+export { interpretationSchema as interpretationDocumentSchema } from "../../domain/interpretation";
+
+// policy: só os pares do Bloco 4 (DM §3.15, v2.20) e IDs do catálogo de appliedRules, sem repetição.
+export const policyDocumentSchema = z
+  .strictObject({
+    outcome: z.enum(POLICY_OUTCOMES),
+    reasonCode: z.enum(POLICY_REASON_CODES),
+    appliedRules: z.array(z.enum(APPLIED_RULE_IDS)),
+  })
+  .refine((policy) => isBlock4Pair(policy.outcome, policy.reasonCode), { message: "par fora dos pares do Bloco 4 (DM §3.15)" })
+  .refine((policy) => new Set(policy.appliedRules).size === policy.appliedRules.length, { message: "appliedRules repetidos" });
+
+export const evidenceDocumentSchema = z.array(z.strictObject({ type: z.enum(EVIDENCE_TYPES), referenceId: z.string().min(1) }));
+
+// toolExecutions (DM §3.12, PW-21): a forma exata do registro da F7a e da F7b.
+export const toolExecutionsDocumentSchema = z.array(
+  z.strictObject({
+    sequence: z.number().int().min(0),
+    stepIndex: z.number().int().min(0),
+    name: z.string().min(1),
+    status: z.enum(["SUCCESS", "FAILED"]),
+    durationMs: z.number().min(0),
+    origin: z.enum(["MODEL", "CODE"]),
+    args: z.json(),
+    result: z.json().optional(),
   }),
 );

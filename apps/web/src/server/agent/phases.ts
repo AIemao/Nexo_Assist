@@ -1,7 +1,5 @@
 import type { Agent } from "@mastra/core/agent";
-import { AFFECTED_SCOPES, COMMITMENT_RISKS, MISSING_FIELDS, TICKET_CATEGORIES, WORK_IMPACTS } from "@nexo/contracts";
-import { z } from "zod";
-import { CONFIDENCES, INTENTS } from "../../domain/interpretation";
+import { interpretationSchema } from "../../domain/interpretation";
 import { MODEL_SETTINGS, providerOptions } from "./model";
 import { ToolExecutionRecorder, type Clock, type JsonValue, type ToolDiagnostics, type ToolExecution, type ToolExecutionStatus } from "./tool-executions";
 import { createTurnRequestContext, type TurnToolContext } from "./tools/turn-context";
@@ -101,25 +99,9 @@ export function filterTranscript(responseMessages: readonly unknown[]): unknown[
 // Saída estruturada da fase 2 (DM §3.12, interpretation): a estrutura do response_format da referência,
 // com os catálogos do @nexo/contracts e do web. A F7b usa o mesmo schema para validar.
 
-export const interpretationSchema = z.strictObject({
-  intent: z.enum(INTENTS),
-  confidence: z.enum(CONFIDENCES),
-  entities: z.strictObject({
-    problem: z.string().optional(),
-    category: z.enum(TICKET_CATEGORIES).optional(),
-    operatingSystem: z.string().optional(),
-    impact: z
-      .strictObject({
-        affectedScope: z.enum(AFFECTED_SCOPES).optional(),
-        workImpact: z.enum(WORK_IMPACTS).optional(),
-        commitmentRisk: z.enum(COMMITMENT_RISKS).optional(),
-      })
-      .optional(),
-  }),
-  missingFields: z.array(z.enum(MISSING_FIELDS)),
-});
-
-export type Interpretation = z.infer<typeof interpretationSchema>;
+// O schema mora no domínio (src/domain/interpretation.ts, F7c), para a persistência validar o documento
+// interpretation sem importar o módulo do agent.
+export { interpretationSchema, type Interpretation } from "../../domain/interpretation";
 
 // ---------------------------------------------------------------------------
 // Execução das fases. O generate pode terminar cancelado (finishReason "aborted", sem exceção e sem
