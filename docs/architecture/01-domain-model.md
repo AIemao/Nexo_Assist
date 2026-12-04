@@ -1,6 +1,6 @@
 # 01 — Domain Model
 
-> Artefato do Bloco 1, **versão 2.19** (ver seção 14, Histórico de versões).
+> Artefato do Bloco 1, **versão 2.20** (ver seção 14, Histórico de versões).
 >
 > **Hierarquia das fontes:** este documento é a **fonte da verdade do domínio**; o `README.md` é a **fonte da verdade do projeto**.
 >
@@ -683,7 +683,8 @@ type PolicyReasonCode = // por que esta ação (política)
   | "USER_CONFIRMED_RESOLUTION"
   | "KNOWLEDGE_ARTICLE"
   | "INFORMATION_REQUEST"
-  | "TICKET_NOT_AVAILABLE";
+  | "TICKET_NOT_AVAILABLE"
+  | "ACTION_NOT_AVAILABLE"; // v2.20
 ```
 
 - `PriorityReasonCode` e `PolicyReasonCode` são **catálogos distintos**.
@@ -698,7 +699,8 @@ type PolicyReasonCode = // por que esta ação (política)
 | `TICKET_NOT_AVAILABLE` | Negação neutra, igual para chamado inexistente e para chamado de outro funcionário (`03-agent-flow.md`, D17) |
 | `INSUFFICIENT_INFORMATION` | Pergunta de coleta: faltam dados para a ação |
 | `OUT_OF_SCOPE` | Assunto fora de TI, redirecionado |
-| `TOOL_FAILURE` | Aviso de instabilidade: uma leitura ou a busca falhou; nada foi inventado nem alterado (v2.19) |
+| `TOOL_FAILURE` | Aviso de instabilidade: uma leitura ou a busca falhou; nada foi inventado nem alterado (v2.19). No Bloco 4, abrange a tentativa de leitura que não produziu resultado utilizável (v2.20, nota abaixo) |
+| `ACTION_NOT_AVAILABLE` | Pedido de ação que o Bloco 4 ainda não executa (transferência, atualização, reabertura, encerramento): sem efeito, sem transferência e sem fechamento (v2.20) |
 
 **[Premissa] Mapeamento `PolicyOutcome` × `PolicyReasonCode` (L5), parcial.** Decisão do autor (2026-11-22). Só os pares do Bloco 4:
 
@@ -709,6 +711,7 @@ type PolicyReasonCode = // por que esta ação (política)
 | `DENY` | `TICKET_NOT_AVAILABLE` |
 | `REDIRECT` | `OUT_OF_SCOPE` |
 | `ANSWER` | `TOOL_FAILURE` (v2.19) |
+| `ANSWER` | `ACTION_NOT_AVAILABLE` (v2.20) |
 
 Os demais pares continuam PENDENTES, nos blocos em que forem necessários (§10; §11.2, L5). A L5 não está resolvida por inteiro.
 
@@ -717,6 +720,11 @@ Os demais pares continuam PENDENTES, nos blocos em que forem necessários (§10;
 - `ANSWER` → `TOOL_FAILURE` vale para a leitura com falha persistente depois do retry e para a falha da busca (`03-agent-flow.md`, P-G).
 - A falha do provider não é `TOOL_FAILURE`: sem interpretação válida, não há `DecisionRecord` (§3.12, `toolExecutions`).
 - `ASK` → `INSUFFICIENT_INFORMATION` também cobre o pedido de esclarecimento da condição 2 do ADR-009 (interpretação estruturalmente válida sem sustentação, inclusive a segunda fase 2 da AF D25), com o `appliedRules` da regra violada.
+
+**[Premissa] `ACTION_NOT_AVAILABLE` e o alcance de `TOOL_FAILURE` no Bloco 4 (v2.20).** Decisão do autor (2026-11-30), na F7c do plano do web. Nota posterior; as regras acima não mudam.
+
+- **`ANSWER` → `ACTION_NOT_AVAILABLE`:** par das intenções `HANDOFF`, `UPDATE_TICKET`, `REOPEN_TICKET` e `CLOSE_CONVERSATION` no Bloco 4. É um pedido de ação que o Bloco 4 ainda não executa: sem efeito, sem transferência (nenhum `ConversationEvent` `HANDOFF`) e sem fechamento; a conversa continua `AI_ACTIVE`. Substitui, no Bloco 4, o par normal dessas intenções (`03-agent-flow.md`, nota de 2026-11-30 sobre a PW-9).
+- **`TOOL_FAILURE` no Bloco 4:** abrange a tentativa de leitura que não produziu resultado utilizável, num turno que continua concluído: a falha técnica da tool (falha persistente depois do retry e exceção capturada na execução), a rejeição da integração com o ticket-service (4xx que não é a negação do chamado, 404 com outro código ou resposta fora do contrato) e a chamada de leitura inválida do modelo (recusa de validação ou argumentos malformados), além da falha da busca (`03-agent-flow.md`, P-G). As causas continuam distintas nos fatos internos do turno e nos registros técnicos. É extensão do mapeamento de política, não mudança da classificação das falhas do turno: um turno com falha (sem interpretação válida) continua sem `DecisionRecord` (§3.12).
 
 **[Premissa] `appliedRules`: convenção e catálogo.** Decisão do autor (2026-11-22).
 
@@ -1405,8 +1413,17 @@ Itens do README **não** cobertos por este modelo, por pertencerem a outros arte
 | v2.17  | v2.16; fechamento da fatia 0 do Bloco 4 (PR #33) | Cabeçalho, "Estado": passa a listar o que a fatia 0 implementou no ticket-service (`normalizeEmail`, `currentDueAt` e o vencido com a regra do `RESOLVED`, persistência de `Employee` com as FKs, leituras do funcionário e leitura por e-mail). Nenhuma regra, entidade, tipo ou função do domínio foi alterada. |
 | v2.18  | v2.17; decisões do autor sobre a parte web das fatias 1 e 2 do Bloco 4 (2026-11-22) | §3.5 e §7.1 (invariante 17): no máximo uma `Conversation` não encerrada por funcionário; retomada ao entrar; nascimento na primeira mensagem; conversa nova só depois de `CLOSED`; vale na persistência, com o risco do DDL manual registrado como [Inferência]. §3.12: `toolExecutions.origin` (`MODEL` ou `CODE`). §3.15: `PolicyReasonCode` ganha `KNOWLEDGE_ARTICLE`, `INFORMATION_REQUEST` e `TICKET_NOT_AVAILABLE`; semântica dos códigos usados no Bloco 4; mapeamento parcial da L5 (pares do Bloco 4); convenção e catálogo dos `appliedRules`, vazio. Cabeçalho "Estado" inalterado. |
 | v2.19  | v2.18; decisões do autor no plano do web do Bloco 4 (2026-11-22) | §3.12: `toolExecutions` com `sequence`, `stepIndex`, `args` e `result?`; semântica de `SUCCESS` e `FAILED`; forma reservada à recusa de validação do Mastra; limitação do Bloco 4 para o turno com falha estrutural; histórico dos turnos anteriores no formato do `toMessages` da tag e fase 2 do turno atual pela resposta da fase 1 em memória. §3.7 e §7.2: `ConversationTicketInteraction.decisionRecordId?` (só em `VIEWED`); `VIEWED` só com a política aprovada e o anexo `TICKET` na mensagem final, único por (`decisionRecordId`, `ticketId`); idempotência por `operationExecutionId` mantida para os demais tipos. §3.8: `TICKET_SELECTOR` com `refId` = id do `DecisionRecord`, verificado contra a conversa da mensagem e o funcionário da sessão, recuperado pelas evidências `TICKET` com a identidade da sessão, sem snapshot no Bloco 4. §3.15: semântica de `TOOL_FAILURE`, também citada na premissa da semântica dos códigos; par `ANSWER` → `TOOL_FAILURE`; falha do provider sem `DecisionRecord`; `ASK` → `INSUFFICIENT_INFORMATION` também para a condição 2 do ADR-009; nove IDs iniciais de `appliedRules`. §9, §10 e §11.2: remissões; §10, parágrafo do ADR-009: achado 2 fora do Bloco 4. Cabeçalho "Estado" inalterado. |
+| v2.20  | v2.19; decisões do autor na F7c do plano do web (2026-11-30) | §3.15: `PolicyReasonCode` ganha `ACTION_NOT_AVAILABLE`, com semântica; par do Bloco 4 `ANSWER` → `ACTION_NOT_AVAILABLE` para `HANDOFF`, `UPDATE_TICKET`, `REOPEN_TICKET` e `CLOSE_CONVERSATION`; `TOOL_FAILURE` abrange no Bloco 4 a tentativa de leitura sem resultado utilizável (falha técnica, rejeição da integração e chamada de leitura inválida do modelo), além da falha da busca, sem mudar a classificação das falhas do turno. Cabeçalho "Estado" inalterado. |
 
 As decisões das versões v2 e v2.1 vieram da antiga README §4.2, aprovada na revisão da v2. Os modelos das seções 3 a 7 derivam da antiga README §4 (v2.2), que não existe mais no README. Esse registro é apenas histórico; o corpo deste documento não cita mais essas seções.
+
+### Alterações da v2.19 para a v2.20
+
+| Item | Seção(ões) | Efeito |
+| --- | --- | --- |
+| `ACTION_NOT_AVAILABLE` | 3.15 | Novo `PolicyReasonCode`, com semântica, e o par do Bloco 4 `ANSWER` → `ACTION_NOT_AVAILABLE` para as quatro intenções de ação que o Bloco 4 não executa |
+| Alcance de `TOOL_FAILURE` | 3.15 | No Bloco 4, a tentativa de leitura sem resultado utilizável (falha técnica, rejeição da integração, chamada de leitura inválida do modelo), além da falha da busca; as causas continuam distintas nos fatos e nos registros |
+| Cabeçalho e histórico | cabeçalho, 14 | Versão 2.20. "Estado" inalterado |
 
 ### Alterações da v2.18 para a v2.19
 

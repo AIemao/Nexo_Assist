@@ -44,6 +44,29 @@ Decisão do autor (2026-11-21).
   - Convenção: todo módulo que importa Prisma, `better-sqlite3`, Mastra ou o cliente gerado fica em `src/server/`.
 - **Mastra no servidor do Next (R-W9).** O `@mastra/core` 1.81.0 carrega e constrói um `Agent` (modelo `ollama/qwen3:8b` pelo model router com `url`) dentro do servidor do Next.js 16.4.6 depois do `next build`, sem configuração extra e sem requisição ao Ollama. Evidência: o `GET /api/health` do smoke responde `agent: "loaded"`. Validado no Windows e na CI (`ubuntu-latest`), no PR da F2.
 
+**Atualização (2026-11-30, F7c do plano do web).** Nota posterior à decisão; o texto acima não muda. Decisão do autor na F7c: contrato do `POST /api/messages`, o Route Handler do turno do funcionário (`apps/web/src/app/api/messages/route.ts`, `runtime` `nodejs`).
+
+- **Pedido:** corpo JSON `{ "content": string }`, objeto estrito (campo extra é 400). Sessão pelo cookie do ADR-012.
+- **Limites:**
+  - `Content-Length` acima de 64 KiB → 413 sem ler o corpo; sem o cabeçalho, ou com ele subdeclarado, a leitura em stream conta os bytes e para no teto (413);
+  - UTF-8 inválido (`TextDecoder` com `fatal`), JSON inválido ou formato fora do contrato → 400;
+  - `content` vazio depois de `trim()` → 400; acima de 4000 code points → 400; o texto gravado é o original;
+  - campo `attachments` → 400 "anexos ainda não são suportados".
+- **Ordem e status:**
+  - sessão inválida → 401;
+  - turno em andamento para o mesmo funcionário → 409, antes de qualquer gravação (registro em memória do processo, separado do lock da Unit of Work);
+  - conversa que não está `AI_ACTIVE` → 409, sem gravar a mensagem;
+  - falha de persistência ou erro inesperado → 500; conexão do banco marcada como indisponível (ADR-011, nota de 2026-11-30) → 503;
+  - 200: `{ conversationId, employeeMessage: { id, createdAt }, agentMessage: { id, content, createdAt } }`. O turno com falha também responde 200, com o texto fixo de falha.
+  - Respostas de erro levam só `{ message }`. O registro de erro usa o contexto `messages` e leva só metadados (tipo do erro, passo e status), nunca conteúdo.
+- **Transações:**
+  - **UoW 1:** obter ou criar a conversa e anexar a mensagem do funcionário, na mesma transação; nova tentativa da UoW inteira só em P2002 (índice único);
+  - **leitura do histórico** numa UoW própria;
+  - **turno** sem nenhuma escrita, com o `request.signal`: o cancelamento (cliente desconectado) não grava nada depois, e a mensagem do funcionário fica abandonada;
+  - **UoW 2:** `DecisionRecord` e mensagem do agent (com `decisionRecordId`) na mesma transação; no turno com falha, só a mensagem do agent com texto fixo. Roda sem o sinal da requisição. **A UoW 2 não altera a `Conversation` nesta fatia:** `flow`, `stage` e `ConversationTicket` entram na F8.
+  - Sem nova tentativa em P1008 ou `SQLITE_BUSY`: falha limpa, 500.
+- **Tempo do turno:** o `requestTimeout` do servidor HTTP do Node limita a recepção da requisição, não a execução do handler; um turno longo não é cortado pelo servidor. O risco de tempo fica no cliente e num eventual proxy (ADR-011, nota de 2026-11-30, correção do R-W4).
+
 ## Alternativas consideradas
 
 ### A. Pages Router
@@ -82,3 +105,4 @@ Mostrar o texto do modelo enquanto ele é gerado. Rejeitada: o texto chegaria ao
 
 - README §1 (tese), §5 (visão geral, princípios, stack e versões) e §8 (credenciais fora do navegador).
 - ADR-001 (estratégia híbrida), ADR-002 (duas aplicações; hipótese de workers e filas), ADR-009 (integração D1; condições 2 e 5; versão do Mastra) e ADR-011 (persistência do web; riscos de empacotamento).
+- ADR-012 (sessão) e Domain Model v2.20 §3.15 (pares do Bloco 4), na nota de 2026-11-30.

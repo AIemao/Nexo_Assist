@@ -417,6 +417,30 @@ describe("D-8: corpos completos da recuperação e do turno seguinte", () => {
     expect(JSON.stringify(code?.result)).toBe(expectedContent);
   });
 
+  it("regressão da F7b: leitura do modelo com sucesso, sem busca, e depois a recuperação CODE (transcript da leitura e o par CODE)", async () => {
+    ticketService.script([{ status: 200, body: { tickets: [SUMMARY_A1] } }]);
+    const question = "Qual é o horário de atendimento do service desk?";
+    const outcome = await agentTurn({
+      script: [toolCalls(["L1", "listMyTickets", {}]), text("Vou verificar."), text(ANSWER_KB_INTERPRETATION), text(VALID_INTERPRETATION)],
+      input: question,
+      messages: [{ authorType: "EMPLOYEE", content: question }],
+    });
+    if (outcome.kind !== "COMPLETED") throw new Error("turno da regressão falhou");
+    expect(outcome.transitions.slice(0, 4)).toStrictEqual(["T1", "T5", "T7", "T10"]);
+    const [list, code] = outcome.toolExecutions;
+    expect(list).toMatchObject({ sequence: 0, stepIndex: 0, name: "listMyTickets", origin: "MODEL", status: "SUCCESS" });
+    expect(code).toMatchObject({ sequence: 1, stepIndex: 2, name: "searchArticles", origin: "CODE", status: "SUCCESS", args: { query: question } });
+    expect(ollama.requests).toHaveLength(4);
+    expect(ollama.requests[3]?.body["messages"]).toStrictEqual([
+      { role: "system", content: SYSTEM_PROMPT },
+      { role: "user", content: question },
+      { role: "assistant", content: null, tool_calls: [{ id: "L1", type: "function", function: { name: "listMyTickets", arguments: "{}" } }] },
+      { role: "tool", tool_call_id: "L1", content: JSON.stringify(list?.result) },
+      { role: "assistant", content: null, tool_calls: [{ id: "code-1", type: "function", function: { name: "searchArticles", arguments: JSON.stringify({ query: question }) } }] },
+      { role: "tool", tool_call_id: "code-1", content: JSON.stringify(code?.result) },
+    ]);
+  });
+
   it("turno seguinte: a execução CODE reconstruída pelo toMessages como as do modelo", async () => {
     const first = await agentTurn({
       script: [text("Vou verificar."), text(ANSWER_KB_INTERPRETATION), text(VALID_INTERPRETATION)],

@@ -69,6 +69,7 @@ model Conversation {
   updatedAt           DateTime
   openOwnerEmployeeId String?            @unique
   messages            Message[]
+  decisionRecords     DecisionRecord[]
 
   @@index([ownerEmployeeId])
 }
@@ -82,7 +83,8 @@ enum MessageAuthorType {
 }
 
 // DM §3.8. O autor em duas colunas; attachments em JSON validado por Zod, com a ordem preservada.
-// position dá a ordem das mensagens na conversa. decisionRecordId sem FK nesta fatia.
+// position dá a ordem das mensagens na conversa. decisionRecordId com FK e único (F7c): no máximo uma
+// mensagem do agent por DecisionRecord.
 model Message {
   id               String            @id
   conversationId   String
@@ -91,9 +93,28 @@ model Message {
   authorType       MessageAuthorType
   authorEmployeeId String?
   content          String
-  decisionRecordId String?
+  decisionRecordId String?           @unique
+  decisionRecord   DecisionRecord?   @relation(fields: [decisionRecordId], references: [id], onDelete: Restrict)
   attachments      Json
   createdAt        DateTime
 
   @@unique([conversationId, position])
+}
+
+// DM §3.12 (F7c). Um por turno concluído do agent. interpretation (com o intent dentro), policy, evidence
+// e toolExecutions em JSON validado por Zod no repositório (plano T4), sem coluna nem enum para o
+// intent. createdAt é coluna técnica, extensão de persistência fora do DM. pendingActionId e
+// pendingActionVersion entram no Bloco 5.
+model DecisionRecord {
+  id             String       @id
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Restrict)
+  interpretation Json
+  policy         Json
+  evidence       Json
+  toolExecutions Json
+  createdAt      DateTime
+  message        Message?
+
+  @@index([conversationId])
 }

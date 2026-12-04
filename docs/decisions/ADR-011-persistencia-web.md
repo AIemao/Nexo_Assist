@@ -85,6 +85,23 @@ Usar a memória ou o storage do Mastra como fonte das mensagens e do estado. Rej
 - O `better-sqlite3` 12.11.1 e o cliente Prisma 7.10.1 (`prisma-client`, gerado em `apps/web/src/generated/prisma`) funcionam no `next build` e no `next start` do Next.js 16.4.6 (Turbopack), **sem `serverExternalPackages`** e sem nenhuma outra configuração: o `next.config.ts` do web está vazio. Evidência: o smoke do web (`apps/web/scripts/smoke.ts`) faz o build, sobe o servidor com um banco temporário migrado e recebe 200 do `GET /api/health` com uma leitura real pelo Prisma; um teste de integração (Vitest) cria e lê `Session` pela Unit of Work.
 - Validado no Windows (máquina do autor) e na CI (`ubuntu-latest`), no PR da F2.
 
+**Atualização (2026-11-30, segurança das transações na F7c do plano do web).** Nota posterior à decisão; o texto acima não muda. Decisão do autor na F7c, depois de experimentos descartáveis.
+
+- **Defeitos confirmados** no `@prisma/adapter-better-sqlite3` 7.10.1 instalado:
+  - **mutex preso depois de falha no BEGIN:** o `startTransaction` adquire o mutex do adapter e roda o `BEGIN`; se o `BEGIN` falha, o `catch` não libera o mutex, e toda transação seguinte falha (P2039 e depois P2028);
+  - **falha no COMMIT sem ROLLBACK:** um `SQLITE_BUSY` no `COMMIT` chega ao Prisma como `DriverAdapterError` com `kind` `SocketTimeout`; o Prisma chama o `rollback()` do adapter, que só libera o mutex, sem rodar o SQL `ROLLBACK`. A conexão fica numa transação aberta, e o `BEGIN` seguinte cai no primeiro defeito.
+  - O `SQLITE_BUSY` numa escrita dentro da transação chega como P1008 e deixa a conexão limpa.
+- **Mitigação** (`apps/web/src/server/persistence/database.ts` e `unit-of-work.ts`):
+  - **WAL** ligado na criação do cliente (`PRAGMA journal_mode=WAL`, verificado), antes da primeira Unit of Work: leitores não bloqueiam o `COMMIT` do escritor, o que tira do caminho normal a falha no `COMMIT` por leitura concorrente;
+  - **lock global da Unit of Work** na aplicação: uma Unit of Work por vez no processo, envolvendo o `$transaction` e a recuperação; a próxima só começa depois da limpeza. Unit of Work dentro de outra é erro de programação, rejeitado na hora;
+  - **ROLLBACK explícito** sob o mesmo lock na falha no `COMMIT` (`SocketTimeout`): o lock só é liberado depois dele. P2010 "no transaction is active" conta como conexão limpa; a Unit of Work falha com erro tipado e nada foi confirmado;
+  - **conexão indisponível:** se o `ROLLBACK` falha por outro motivo, a conexão é marcada como indisponível (estado do módulo); toda Unit of Work seguinte falha na hora com erro tipado, e a rota responde 503;
+  - **sem recriação automática** do `PrismaClient`: a recuperação é reiniciar o processo;
+  - nova tentativa só da Unit of Work inteira, só em P2002; nenhuma em P1008 ou `SQLITE_BUSY`.
+- **Contrato de processo único:** o lock global, o registro de turnos em andamento por funcionário e a marca de conexão indisponível vivem na memória de um único processo do Next.js. Mais de um processo sobre o mesmo arquivo SQLite (cluster, várias instâncias) está fora do contrato do Bloco 4; o índice único de posição da mensagem continua sendo a garantia no banco.
+- **Correção do R-W4 do plano do web:** o `requestTimeout` do servidor HTTP do Node (padrão de 300 s) limita a recepção da requisição, não a execução do handler. Um handler de 310 s não foi cortado no experimento; um corpo enviado devagar foi cortado com 408. O risco de tempo do turno fica no cliente e num eventual proxy, não no servidor do Next.js (ADR-013, nota de 2026-11-30).
+- **Evidência:** `apps/web/test/unit-of-work-safety.test.ts` (WAL, ordem do lock, ROLLBACK limpo, conexão indisponível, falha real no `COMMIT` com o adapter e recuperação, Unit of Work aninhada, posição sob concorrência com um segundo processo).
+
 ## Consequências
 
 **Positivas**

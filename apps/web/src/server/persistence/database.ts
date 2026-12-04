@@ -11,14 +11,41 @@ export function createPrismaClient(databaseUrl: string, busyTimeoutMs = DEFAULT_
   return new PrismaClient({ adapter: new PrismaBetterSqlite3({ url: databaseUrl, timeout: busyTimeoutMs }) });
 }
 
+export class WriteAheadLogError extends Error {
+  constructor() {
+    super("o banco do web não entrou no modo WAL");
+    this.name = "WriteAheadLogError";
+  }
+}
+
+// Modo WAL (ADR-011, nota de 2026-11-30): o COMMIT não espera leitores de outra conexão, o que elimina
+// o SQLITE_BUSY no COMMIT por leitura concorrente (o caminho que deixa a conexão do adapter presa). O
+// PRAGMA roda fora de transação; o modo fica gravado no arquivo do banco.
+export async function enableWriteAheadLog(prisma: Pick<PrismaClient, "$queryRawUnsafe">): Promise<void> {
+  const rows = await prisma.$queryRawUnsafe<{ journal_mode: string }[]>("PRAGMA journal_mode=WAL");
+  if (rows[0]?.journal_mode !== "wal") throw new WriteAheadLogError();
+}
+
+export interface Database {
+  prisma: PrismaClient;
+  unitOfWork: UnitOfWork;
+}
+
+// Cliente e Unit of Work do banco do web, com o WAL ligado ao criar o cliente. A primeira Unit of Work
+// espera o PRAGMA terminar.
+export function createDatabase(databaseUrl: string, busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS): Database {
+  const prisma = createPrismaClient(databaseUrl, busyTimeoutMs);
+  const ready = enableWriteAheadLog(prisma);
+  // A falha aparece na primeira Unit of Work, não como rejeição solta.
+  ready.catch(() => undefined);
+  return { prisma, unitOfWork: createUnitOfWork(prisma, { ready }) };
+}
+
 // Um cliente (uma conexão pelo adapter) por processo do servidor.
-let current: { prisma: PrismaClient; unitOfWork: UnitOfWork } | undefined;
+let current: Database | undefined;
 
 export function getUnitOfWork(): UnitOfWork {
-  if (current === undefined) {
-    const prisma = createPrismaClient(requireConfig().webDatabaseUrl);
-    current = { prisma, unitOfWork: createUnitOfWork(prisma) };
-  }
+  current ??= createDatabase(requireConfig().webDatabaseUrl);
   return current.unitOfWork;
 }
 

@@ -3,6 +3,7 @@ import type { Conversation } from "../src/domain/conversation";
 import { Prisma } from "../src/generated/prisma/client";
 import { getOrCreateOpenConversation } from "../src/server/conversation/conversation-service";
 import type { ConversationRepository } from "../src/server/persistence/conversation-repository";
+import type { DecisionRecordRepository } from "../src/server/persistence/decision-record-repository";
 import type { MessageRepository } from "../src/server/persistence/message-repository";
 import type { SessionRepository } from "../src/server/persistence/session-repository";
 import type { UnitOfWork } from "../src/server/persistence/unit-of-work";
@@ -49,10 +50,11 @@ function fakeUnitOfWork(script: { reads: (Conversation | undefined)[]; creates: 
   };
   const sessions: SessionRepository = { create: unused, findByTokenHash: unused, revoke: unused, deleteExpiredBefore: unused, count: unused };
   const messages: MessageRepository = { append: unused, listByConversation: unused };
+  const decisionRecords: DecisionRecordRepository = { create: unused, findByIds: unused };
   const unitOfWork: UnitOfWork = {
     execute(work) {
       calls.push("uow");
-      return work({ sessions, conversations, messages });
+      return work({ sessions, conversations, messages, decisionRecords });
     },
   };
   return { unitOfWork, calls };

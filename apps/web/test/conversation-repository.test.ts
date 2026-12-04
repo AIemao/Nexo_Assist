@@ -196,6 +196,18 @@ describe("repositório de mensagem (DM v2.19 §3.8)", () => {
       ],
     });
     await uow.execute(({ messages }) => messages.append(message("m1")));
+    // F7c: decisionRecordId tem FK; o DecisionRecord precisa existir.
+    await uow.execute(({ decisionRecords }) =>
+      decisionRecords.create({
+        id: "dr-1",
+        conversationId: "conv-1",
+        interpretation: { intent: "CLARIFY", confidence: "LOW", entities: {}, missingFields: [] },
+        policy: { outcome: "ASK", reasonCode: "INSUFFICIENT_INFORMATION", appliedRules: [] },
+        evidence: [],
+        toolExecutions: [],
+        createdAt: "2026-11-30T12:00:00.000Z",
+      }),
+    );
     await uow.execute(({ messages }) => messages.append(agent));
     await uow.execute(({ messages }) => messages.append(message("m3", { author: { type: "SYSTEM" } })));
     const listed = await uow.execute(({ messages }) => messages.listByConversation("conv-1"));
