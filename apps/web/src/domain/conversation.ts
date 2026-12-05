@@ -64,6 +64,10 @@ export interface Conversation {
   updatedAt: string;
 }
 
+// DM §3.7 (F8a-2). Catálogo persistido; no Bloco 4 só VIEWED é gravado.
+export const CONVERSATION_TICKET_INTERACTION_TYPES = ["CREATED", "UPDATED", "REOPENED", "VIEWED", "HANDED_OFF"] as const;
+export type ConversationTicketInteractionType = (typeof CONVERSATION_TICKET_INTERACTION_TYPES)[number];
+
 // DM §3.8.
 export const MESSAGE_AUTHOR_TYPES = ["EMPLOYEE", "ANALYST", "AGENT", "SYSTEM"] as const;
 export type MessageAuthorType = (typeof MESSAGE_AUTHOR_TYPES)[number];

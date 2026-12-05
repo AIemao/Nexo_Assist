@@ -12,6 +12,7 @@ import { handlePostMessage, MESSAGE_ROUTE_MESSAGES, type PostMessageDeps } from 
 import { POLICY_TEXTS, ticketListText } from "../src/server/conversation/policy-texts";
 import { bundledArticleRepository } from "../src/server/knowledge/articles";
 import type { ErrorLogRecord } from "../src/server/observability/error-log";
+import { isMessagePositionConflict } from "../src/server/persistence/prisma-errors";
 import { createUnitOfWork, type UnitOfWork, type UnitOfWorkRepositories } from "../src/server/persistence/unit-of-work";
 import { createSessionIn } from "../src/server/session/session-service";
 import { createTicketServiceClient } from "../src/server/ticket-service/client";
@@ -36,11 +37,14 @@ afterAll(async () => {
   await ticketService?.close();
 });
 
-// Unit of Work instrumentada: conta as escritas e injeta falhas por método e chamada.
+// Unit of Work instrumentada: conta as escritas, injeta falhas por método e chamada e permite trocar o
+// comportamento de um método (F8a-2), com acesso ao método real.
 type Injection = (call: number) => Error | undefined;
+type Behavior = (call: number, original: (...args: unknown[]) => Promise<unknown>, args: unknown[]) => Promise<unknown>;
 function instrument(inner: UnitOfWork) {
   const counts = { writes: 0, calls: {} as Record<string, number> };
   const injections = new Map<string, Injection>();
+  const behaviors = new Map<string, Behavior>();
   const wrap = <T extends object>(repo: T, prefix: string, writes: readonly string[]): T =>
     new Proxy(repo, {
       get(target, property, receiver) {
@@ -52,7 +56,9 @@ function instrument(inner: UnitOfWork) {
           const failure = injections.get(name)?.(call);
           if (failure !== undefined) throw failure;
           if (writes.includes(String(property))) counts.writes++;
-          return (value as (...a: unknown[]) => unknown).apply(target, args);
+          const original = async (...a: unknown[]) => (value as (...b: unknown[]) => unknown).apply(target, a);
+          const behavior = behaviors.get(name);
+          return behavior === undefined ? original(...args) : behavior(call, original, args);
         };
       },
     });
@@ -64,11 +70,12 @@ function instrument(inner: UnitOfWork) {
           conversations: wrap(repos.conversations, "conversations", ["create", "updateInteractionContext", "updateInteractionContextIfActive", "close"]),
           messages: wrap(repos.messages, "messages", ["append"]),
           decisionRecords: wrap(repos.decisionRecords, "decisionRecords", ["create"]),
+          conversationTickets: wrap(repos.conversationTickets, "conversationTickets", ["recordInteraction"]),
         }),
       );
     },
   };
-  return { unitOfWork, counts, injections };
+  return { unitOfWork, counts, injections, behaviors };
 }
 
 interface Harness {
@@ -159,6 +166,28 @@ async function turnOf(content: string, script: ScriptedReply[], harness: Harness
 const contextOf = (row: { flow: string; stage: string; targetTicketId: string | null; collectedData: unknown }) => [row.flow, row.stage, row.targetTicketId, row.collectedData];
 const setContext = (context: InteractionContext, harness: Harness = h) =>
   harness.db.prisma.conversation.updateMany({ data: { flow: context.flow, stage: context.stage, targetTicketId: context.targetTicketId ?? null } });
+const ticketCounts = async (harness: Harness = h) => ({
+  links: await harness.db.prisma.conversationTicket.count(),
+  interactions: await harness.db.prisma.conversationTicketInteraction.count(),
+});
+
+// P2002 real de posição, produzido pelo adapter (F8a-2): duas mensagens na mesma posição de uma conversa
+// auxiliar, apagada em seguida. O objeto de erro é o do banco, com os metadados reais.
+async function realPositionConflict(harness: Harness): Promise<Error> {
+  const now = new Date();
+  await harness.db.prisma.conversation.create({ data: { id: "aux", ownerEmployeeId: "EMP-AUX", status: "AI_ACTIVE", flow: "NONE", stage: "IDLE", createdAt: now, updatedAt: now, openOwnerEmployeeId: "EMP-AUX" } });
+  const row = { conversationId: "aux", position: 1, authorType: "SYSTEM" as const, content: "x", attachments: [], createdAt: now };
+  await harness.db.prisma.message.create({ data: { ...row, id: "aux-1" } });
+  const error = await harness.db.prisma.message.create({ data: { ...row, id: "aux-2" } }).then(
+    () => undefined,
+    (e: unknown) => e,
+  );
+  await harness.db.prisma.message.deleteMany({ where: { conversationId: "aux" } });
+  await harness.db.prisma.conversation.delete({ where: { id: "aux" } });
+  if (!isMessagePositionConflict(error)) throw new Error("o banco não produziu o P2002 de posição");
+  return error as Error;
+}
+
 const allModelBodies = () => JSON.stringify(ollama.requests.map((request) => request.body));
 
 describe("cenários do Bloco 4 (modelo falso)", () => {
@@ -191,6 +220,8 @@ describe("cenários do Bloco 4 (modelo falso)", () => {
     expect(message.decisionRecordId).toBe(record?.id);
     expect(contextOf(conversation)).toStrictEqual(["TICKET_LOOKUP", "SELECTING_TICKET", null, null]);
     expect(JSON.stringify([body, record, message])).not.toContain(B1);
+    // A listagem não associa (DM §3.7): nenhum ConversationTicket nem interação.
+    expect(await ticketCounts()).toStrictEqual({ links: 0, interactions: 0 });
   });
 
   it("SC-05: id de B1 confirmado, o ticket-service nega → DENY + TICKET_NOT_AVAILABLE + SD-PRIVACY-001, sem anexo, sem foco", async () => {
@@ -200,6 +231,7 @@ describe("cenários do Bloco 4 (modelo falso)", () => {
     expect(record?.policy).toStrictEqual({ outcome: "DENY", reasonCode: "TICKET_NOT_AVAILABLE", appliedRules: ["SD-PRIVACY-001"] });
     expect([body.agentMessage.content, body.agentMessage.attachments, record?.evidence]).toStrictEqual([POLICY_TEXTS.INDISPONIVEL, [], []]);
     expect(contextOf(conversation)).toStrictEqual(["NONE", "IDLE", null, null]);
+    expect(await ticketCounts()).toStrictEqual({ links: 0, interactions: 0 });
   });
 
   it("SC-12: OUT_OF_SCOPE → REDIRECT + OUT_OF_SCOPE + SD-SCOPE-001, T_FORA, conversa AI_ACTIVE", async () => {
@@ -231,7 +263,8 @@ describe("cenários do Bloco 4 (modelo falso)", () => {
             policy: result.record?.policy,
             evidence: result.record?.evidence,
             context: contextOf(result.conversation),
-            viewed: 0,
+            // Contagem real (F8a-2): nenhuma associação e nenhuma interação nos dois casos.
+            tickets: await ticketCounts(harness),
           },
           results: executions.map((execution) => execution.result),
           args: executions.map((execution) => execution.args),
@@ -248,6 +281,7 @@ describe("cenários do Bloco 4 (modelo falso)", () => {
     expect(b.results).toStrictEqual(a.results);
     expect(a.results).toStrictEqual([{ found: false }]);
     expect(a.observable.context).toStrictEqual(["NONE", "IDLE", "INC-5", null]);
+    expect(a.observable.tickets).toStrictEqual({ links: 0, interactions: 0 });
     // Fora do escopo: o argumento (o id pedido) difere por definição e não é visível.
     expect([a.args, b.args]).toStrictEqual([[{ ticketId: TKT_X }], [{ ticketId: B1 }]]);
   });
@@ -406,12 +440,11 @@ describe("UoW 2: contexto condicional e nova tentativa", () => {
     expect(h.logs).toStrictEqual([{ context: "messages", errorType: "ConversationChangedError", step: "UOW2", status: 409 }]);
   });
 
-  it("nova tentativa (P2002) recalcula o id do DecisionRecord e o refId do seletor do zero", async () => {
+  it("nova tentativa (P2002 real de posição) recalcula o id do DecisionRecord e o refId do seletor do zero", async () => {
     ticketService.script([{ status: 200, body: { tickets: [SUMMARY_A1] } }]);
+    const conflict = await realPositionConflict(h);
     // append 1 = mensagem do funcionário (UoW 1); append 2 = primeira tentativa da UoW 2.
-    h.instrumented.injections.set("messages.append", (call) =>
-      call === 2 ? new Prisma.PrismaClientKnownRequestError("erro P2002", { code: "P2002", clientVersion: "7.10.1" }) : undefined,
-    );
+    h.instrumented.injections.set("messages.append", (call) => (call === 2 ? conflict : undefined));
     const { body, record, message } = await turnOf("Meus chamados", [toolCalls(["L1", "listMyTickets", {}]), text("x"), text(interp("LIST_MY_TICKETS"))]);
     expect(await h.db.prisma.decisionRecord.count()).toBe(1);
     // ids: sessão, conversa, mensagem do funcionário, DR da 1ª tentativa, DR da 2ª tentativa, mensagem.
@@ -495,5 +528,166 @@ describe("UoW 2: contexto condicional e nova tentativa", () => {
     ticketService.script([{ status: 200, body: DETAIL_A1 }]);
     const { conversation } = await turnOf(A1, [toolCalls(["V1", "viewMyTicket", { ticketId: A1 }]), text("x"), text(interp("VIEW_TICKET"))]);
     expect(contextOf(conversation)).toStrictEqual(["NONE", "IDLE", A1, null]);
+  });
+});
+
+describe("UoW 2: associação e VIEWED (F8a-2)", () => {
+  const viewScript = (id: string = A1, extra: [string, string, unknown][] = []): ScriptedReply[] => [toolCalls(["V1", "viewMyTicket", { ticketId: id }], ...extra), text("x"), text(interp("VIEW_TICKET"))];
+  const iso = (value: Date | undefined) => value?.toISOString();
+
+  it("VIEW confirmada cria a associação e um VIEWED com o DecisionRecord do turno, no instante do turno", async () => {
+    ticketService.script([{ status: 200, body: DETAIL_A1 }]);
+    const { record, message } = await turnOf(`chamado ${A1}`, viewScript());
+    const links = await h.db.prisma.conversationTicket.findMany();
+    const interactions = await h.db.prisma.conversationTicketInteraction.findMany();
+    expect(links).toMatchObject([{ conversationId: message.conversationId, ticketId: A1 }]);
+    expect(interactions).toMatchObject([{ conversationId: message.conversationId, ticketId: A1, type: "VIEWED", decisionRecordId: record?.id, operationExecutionId: null }]);
+    expect([iso(links[0]?.linkedAt), iso(interactions[0]?.occurredAt), iso(message.createdAt)]).toStrictEqual([iso(record?.createdAt), iso(record?.createdAt), iso(record?.createdAt)]);
+  });
+
+  it("atomicidade: uma falha depois do VIEWED gravado desfaz o DecisionRecord, a mensagem, a associação e o contexto", async () => {
+    ticketService.script([{ status: 200, body: DETAIL_A1 }]);
+    h.instrumented.behaviors.set("conversationTickets.recordInteraction", async (_call, original, args) => {
+      await original(...args);
+      throw new Error("falha injetada depois do VIEWED");
+    });
+    ollama.script(viewScript());
+    const response = await send(`chamado ${A1}`);
+    expect(response.status).toBe(500);
+    expect(await h.db.prisma.decisionRecord.count()).toBe(0);
+    expect((await h.db.prisma.message.findMany()).map((m) => m.authorType)).toStrictEqual(["EMPLOYEE"]);
+    expect(await ticketCounts()).toStrictEqual({ links: 0, interactions: 0 });
+    expect(contextOf(await h.db.prisma.conversation.findFirstOrThrow())).toStrictEqual(["NONE", "IDLE", null, null]);
+  });
+
+  // VIEWED = anexos TICKET da mensagem, em cada linha da tabela de decisão.
+  const draft = { title: "t", description: "d", type: "REQ", category: "HARDWARE", impactAssessment: { affectedScope: "SELF", workImpact: "NONE", commitmentRisk: "NO" } };
+  const listScript = (extra: [string, string, unknown][] = []): ScriptedReply[] => [toolCalls(["L1", "listMyTickets", {}], ...extra), text("x"), text(interp("LIST_MY_TICKETS"))];
+  it.each([
+    ["VIEW confirmada", `chamado ${A1}`, viewScript(), [{ status: 200, body: DETAIL_A1 }], 1],
+    ["VIEW confirmada com SD-TOOL-001 (o anexo existe)", `chamado ${A1}`, viewScript(A1, [["H1", "requestHandoff", {}]]), [{ status: 200, body: DETAIL_A1 }], 1],
+    ["leitura não confirmada", "Qual o status do meu chamado?", viewScript(), [{ status: 200, body: DETAIL_A1 }], 0],
+    ["D com dois ids", `chamado ${A1} e chamado INC-2`, viewScript(A1, [["V2", "viewMyTicket", { ticketId: "INC-2" }]]), [{ status: 200, body: DETAIL_A1 }, { status: 404, body: TICKET_NOT_FOUND }], 0],
+    ["DENY", `chamado ${TKT_X}`, viewScript(TKT_X), [{ status: 404, body: TICKET_NOT_FOUND }], 0],
+    ["TOOL_FAILURE", `chamado ${A1}`, viewScript(), [{ status: 503 }], 0],
+    ["LIST", "Meus chamados", listScript(), [{ status: 200, body: { tickets: [SUMMARY_A1] } }], 0],
+    ["LIST com SD-TOOL-001", "Meus chamados", listScript([["P1", "proposeTicketDraft", draft]]), [{ status: 200, body: { tickets: [SUMMARY_A1] } }], 0],
+    ["ANSWER_KB", "Qual é o horário?", [toolCalls(["S1", "searchArticles", { query: "horario" }]), text("x"), text(interp("ANSWER_KB"))], [{ status: 500 }], 0],
+    ["REDIRECT", "Saldo de férias?", [text("x"), text(interp("OUT_OF_SCOPE"))], [{ status: 500 }], 0],
+    ["ACTION_NOT_AVAILABLE", "Quero falar com uma pessoa.", [text("x"), text(interp("HANDOFF"))], [{ status: 500 }], 0],
+  ] as const)("%s: número de VIEWED igual ao de anexos TICKET, com os mesmos ids (%#)", async (_label, content, script, tickets, expected) => {
+    ticketService.script([...tickets] as { status: number; body?: unknown }[]);
+    const { message } = await turnOf(content, [...script]);
+    const ticketAttachments = (message.attachments as { kind: string; refId: string }[]).filter((attachment) => attachment.kind === "TICKET").map((attachment) => attachment.refId);
+    const interactions = await h.db.prisma.conversationTicketInteraction.findMany({ where: { decisionRecordId: message.decisionRecordId } });
+    expect(interactions.map((interaction) => interaction.ticketId)).toStrictEqual(ticketAttachments);
+    expect(interactions).toHaveLength(expected);
+    expect(await h.db.prisma.conversationTicketInteraction.count()).toBe(expected);
+  });
+
+  it("P2002 real de posição na primeira tentativa, depois do DecisionRecord criado: no fim, um DecisionRecord, uma mensagem do agent, uma associação e um VIEWED, com os ids da segunda tentativa", async () => {
+    ticketService.script([{ status: 200, body: DETAIL_A1 }]);
+    const conflict = await realPositionConflict(h);
+    h.instrumented.injections.set("messages.append", (call) => (call === 2 ? conflict : undefined));
+    const { record, message } = await turnOf(`chamado ${A1}`, viewScript());
+    expect(h.instrumented.counts.calls["decisionRecords.create"]).toBe(2);
+    // Ids da UoW 2: tentativa 1 (DR, mensagem); tentativa 2 (DR, mensagem, interação).
+    const [firstRecord, , secondRecord, secondMessage, secondInteraction] = h.ids.generated.slice(-5);
+    expect([record?.id, message.id]).toStrictEqual([secondRecord, secondMessage]);
+    expect(await h.db.prisma.decisionRecord.findMany({ select: { id: true } })).toStrictEqual([{ id: secondRecord }]);
+    expect(await h.db.prisma.decisionRecord.count({ where: { id: firstRecord } })).toBe(0);
+    expect(await h.db.prisma.message.count({ where: { authorType: "AGENT" } })).toBe(1);
+    expect(await h.db.prisma.conversationTicketInteraction.findMany({ select: { id: true, decisionRecordId: true } })).toStrictEqual([{ id: secondInteraction, decisionRecordId: secondRecord }]);
+    expect(await ticketCounts()).toStrictEqual({ links: 1, interactions: 1 });
+  });
+
+  it("P2002 de domínio (dois VIEWED do mesmo chamado no mesmo DecisionRecord, por um repositório envolto): uma tentativa só, 500 e nada gravado", async () => {
+    ticketService.script([{ status: 200, body: DETAIL_A1 }]);
+    h.instrumented.behaviors.set("conversationTickets.recordInteraction", async (_call, original, args) => {
+      await original(...args);
+      return original({ ...(args[0] as object), id: "viewed-duplicado" });
+    });
+    ollama.script(viewScript());
+    const response = await send(`chamado ${A1}`);
+    expect(response.status).toBe(500);
+    expect(response.body).toStrictEqual({ message: MESSAGE_ROUTE_MESSAGES.internal });
+    expect(h.instrumented.counts.calls["decisionRecords.create"]).toBe(1);
+    expect(await h.db.prisma.decisionRecord.count()).toBe(0);
+    expect(await ticketCounts()).toStrictEqual({ links: 0, interactions: 0 });
+    expect(h.logs).toStrictEqual([{ context: "messages", errorType: "PrismaClientKnownRequestError", step: "UOW2", status: 500 }]);
+  });
+
+  const p2002 = (meta: Record<string, unknown> | undefined) => new Prisma.PrismaClientKnownRequestError("erro P2002", { code: "P2002", clientVersion: "7.10.1", ...(meta === undefined ? {} : { meta }) });
+  it.each([
+    ["sem metadados", p2002(undefined)],
+    ["formato desconhecido", p2002({ modelName: "Message", driverAdapterError: "UNIQUE constraint failed" })],
+    ["modelName Message sem campos", p2002({ modelName: "Message" })],
+    ["modelName Message com campos incompletos", p2002({ modelName: "Message", driverAdapterError: { cause: { constraint: { fields: ["position"] } } } })],
+  ])("P2002 %s na UoW 2: sem nova tentativa, 500", async (_label, failure) => {
+    ticketService.script([{ status: 200, body: { tickets: [SUMMARY_A1] } }]);
+    h.instrumented.injections.set("messages.append", (call) => (call === 2 ? failure : undefined));
+    ollama.script(listScript());
+    const response = await send("Meus chamados");
+    expect(response.status).toBe(500);
+    expect(h.instrumented.counts.calls["decisionRecords.create"]).toBe(1);
+    expect(await h.db.prisma.decisionRecord.count()).toBe(0);
+  });
+
+  it("instante único: na nova tentativa, createdAt do DecisionRecord e da mensagem, linkedAt e occurredAt são o instante da primeira tentativa; associação que já existia mantém o linkedAt original", async () => {
+    let tick = 0;
+    // Mesmo dia da sessão do harness (8 h de validade).
+    const ticking = { now: () => new Date(Date.parse("2026-12-04T12:00:00.000Z") + 60_000 * tick++) };
+    // Turno 1: cria a associação, sem nova tentativa.
+    ticketService.script([{ status: 200, body: DETAIL_A1 }]);
+    ollama.script(viewScript());
+    expect((await send(`chamado ${A1}`, { clock: ticking })).status).toBe(200);
+    const originalLink = await h.db.prisma.conversationTicket.findFirstOrThrow();
+    // Turno 2: P2002 de posição na primeira tentativa da UoW 2.
+    const conflict = await realPositionConflict(h);
+    const appendsBefore = h.instrumented.counts.calls["messages.append"] ?? 0;
+    h.instrumented.injections.set("messages.append", (call) => (call === appendsBefore + 2 ? conflict : undefined));
+    ticketService.script([{ status: 200, body: DETAIL_A1 }]);
+    ollama.script(viewScript());
+    const second = await send(`de novo o chamado ${A1}`, { clock: ticking });
+    expect(second.status).toBe(200);
+    const record = await h.db.prisma.decisionRecord.findFirstOrThrow({ where: { message: { id: second.body.agentMessage.id } } });
+    const message = await h.db.prisma.message.findUniqueOrThrow({ where: { id: second.body.agentMessage.id } });
+    const interaction = await h.db.prisma.conversationTicketInteraction.findFirstOrThrow({ where: { decisionRecordId: record.id } });
+    expect([iso(message.createdAt), iso(interaction.occurredAt)]).toStrictEqual([iso(record.createdAt), iso(record.createdAt)]);
+    expect(second.body.agentMessage.createdAt).toBe(iso(record.createdAt));
+    const link = await h.db.prisma.conversationTicket.findFirstOrThrow();
+    expect(iso(link.linkedAt)).toBe(iso(originalLink.linkedAt));
+    expect(iso(link.linkedAt)).not.toBe(iso(record.createdAt));
+    expect(await ticketCounts()).toStrictEqual({ links: 1, interactions: 2 });
+  });
+
+  it("instante único com associação nova: linkedAt = occurredAt = createdAt da primeira tentativa", async () => {
+    let tick = 0;
+    // Mesmo dia da sessão do harness (8 h de validade).
+    const ticking = { now: () => new Date(Date.parse("2026-12-04T12:00:00.000Z") + 60_000 * tick++) };
+    const conflict = await realPositionConflict(h);
+    h.instrumented.injections.set("messages.append", (call) => (call === 2 ? conflict : undefined));
+    ticketService.script([{ status: 200, body: DETAIL_A1 }]);
+    ollama.script(viewScript());
+    const response = await send(`chamado ${A1}`, { clock: ticking });
+    const record = await h.db.prisma.decisionRecord.findFirstOrThrow();
+    const link = await h.db.prisma.conversationTicket.findFirstOrThrow();
+    const interaction = await h.db.prisma.conversationTicketInteraction.findFirstOrThrow();
+    expect([iso(link.linkedAt), iso(interaction.occurredAt), response.body.agentMessage.createdAt]).toStrictEqual([iso(record.createdAt), iso(record.createdAt), iso(record.createdAt)]);
+  });
+
+  it("integridade: VIEWED recusado quando a mensagem com o anexo não é a mensagem do agent daquele DecisionRecord; 500 e nada gravado", async () => {
+    ticketService.script([{ status: 200, body: DETAIL_A1 }]);
+    h.instrumented.behaviors.set("messages.append", async (call, original, args) => {
+      const message = args[0] as { decisionRecordId?: string };
+      // UoW 2: a mensagem do agent é gravada sem o vínculo com o DecisionRecord.
+      return call === 2 ? original({ ...message, decisionRecordId: undefined }) : original(message);
+    });
+    ollama.script(viewScript());
+    const response = await send(`chamado ${A1}`);
+    expect(response.status).toBe(500);
+    expect(await h.db.prisma.decisionRecord.count()).toBe(0);
+    expect(await ticketCounts()).toStrictEqual({ links: 0, interactions: 0 });
+    expect(h.logs).toStrictEqual([{ context: "messages", errorType: "InvalidConversationTicketInteractionError", step: "UOW2", status: 500 }]);
   });
 });

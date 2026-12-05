@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest";
 import {
   CONVERSATION_STATUSES,
+  CONVERSATION_TICKET_INTERACTION_TYPES,
   INTERACTION_FLOWS,
   INTERACTION_STAGES,
   MESSAGE_AUTHOR_TYPES,
   RESOLUTION_SOURCES,
   type ConversationStatus,
+  type ConversationTicketInteractionType,
   type InteractionFlow,
   type InteractionStage,
   type MessageAuthorType,
@@ -13,6 +15,7 @@ import {
 } from "../src/domain/conversation";
 import {
   ConversationStatus as PrismaConversationStatusEnum,
+  ConversationTicketInteractionType as PrismaConversationTicketInteractionTypeEnum,
   InteractionFlow as PrismaInteractionFlowEnum,
   InteractionStage as PrismaInteractionStageEnum,
   MessageAuthorType as PrismaMessageAuthorTypeEnum,
@@ -20,6 +23,7 @@ import {
 } from "../src/generated/prisma/enums";
 import type {
   ConversationStatus as PrismaConversationStatus,
+  ConversationTicketInteractionType as PrismaConversationTicketInteractionType,
   InteractionFlow as PrismaInteractionFlow,
   InteractionStage as PrismaInteractionStage,
   MessageAuthorType as PrismaMessageAuthorType,
@@ -44,6 +48,7 @@ export type CatalogTypeChecks = {
   interactionStage: Assert<Equals<InteractionStage, PrismaInteractionStage>>;
   resolutionSource: Assert<Equals<ResolutionSource, PrismaResolutionSource>>;
   messageAuthorType: Assert<Equals<MessageAuthorType, PrismaMessageAuthorType>>;
+  conversationTicketInteractionType: Assert<Equals<ConversationTicketInteractionType, PrismaConversationTicketInteractionType>>;
 };
 
 const catalogs = [
@@ -52,6 +57,7 @@ const catalogs = [
   { name: "InteractionStage", domain: INTERACTION_STAGES, prisma: Object.values(PrismaInteractionStageEnum) },
   { name: "ResolutionSource", domain: RESOLUTION_SOURCES, prisma: Object.values(PrismaResolutionSourceEnum) },
   { name: "MessageAuthorType", domain: MESSAGE_AUTHOR_TYPES, prisma: Object.values(PrismaMessageAuthorTypeEnum) },
+  { name: "ConversationTicketInteractionType", domain: CONVERSATION_TICKET_INTERACTION_TYPES, prisma: Object.values(PrismaConversationTicketInteractionTypeEnum) },
 ] as const;
 
 describe("catálogos do web e enums do Prisma", () => {

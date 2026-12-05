@@ -13,6 +13,8 @@ export class InvalidMessageError extends Error {
 export interface MessageRepository {
   append(message: Message): Promise<Message>;
   listByConversation(conversationId: string): Promise<Message[]>;
+  // A mensagem ligada a um DecisionRecord (no máximo uma: decisionRecordId é único), ou undefined.
+  findByDecisionRecordId(decisionRecordId: string): Promise<Message | undefined>;
 }
 
 export function createMessageRepository(db: Pick<PrismaClient, "message">): MessageRepository {
@@ -40,6 +42,11 @@ export function createMessageRepository(db: Pick<PrismaClient, "message">): Mess
     async listByConversation(conversationId) {
       const rows = await db.message.findMany({ where: { conversationId }, orderBy: { position: "asc" } });
       return rows.map(toDomain);
+    },
+
+    async findByDecisionRecordId(decisionRecordId) {
+      const row = await db.message.findUnique({ where: { decisionRecordId } });
+      return row === null ? undefined : toDomain(row);
     },
   };
 }

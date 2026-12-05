@@ -4,7 +4,7 @@ import type { TurnInput, TurnOutcome } from "../agent/turn";
 import { readBodyText } from "../http/body";
 import { errorTypeOf, type ErrorLogger } from "../observability/error-log";
 import type { DecisionRecord } from "../persistence/decision-record-repository";
-import { isUniqueViolation } from "../persistence/prisma-errors";
+import { isMessagePositionConflict, isUniqueViolation } from "../persistence/prisma-errors";
 import { DatabaseUnavailableError, type UnitOfWork } from "../persistence/unit-of-work";
 import type { Clock, IdGenerator } from "../runtime";
 import { readSessionCookie } from "../session/cookie";
@@ -26,7 +26,7 @@ import { buildTurnInput } from "./turn-history";
 // 5. leitura do histórico numa UoW própria (só leitura);
 // 6. turno da F7b, sem nenhuma escrita, com o sinal da requisição (TURN_CANCELLED);
 // 7. UoW 2, numa tentativa: id do DecisionRecord, política (F8a-1, função pura), DecisionRecord, mensagem
-//    do agent com os anexos e o contexto da conversa (updateMany só em AI_ACTIVE; sem a conversa
+//    do agent com os anexos, associação e VIEWED do anexo TICKET (F8a-2) e o contexto da conversa (updateMany só em AI_ACTIVE; sem a conversa
 //    esperada, nada é gravado e a resposta é 409). No turno com falha, só a mensagem do agent com texto
 //    fixo, sem tocar a Conversation. A UoW 2 roda sem o sinal da requisição. Numa nova tentativa (P2002),
 //    id, política, anexos e mensagem são recalculados do zero.
@@ -111,13 +111,17 @@ async function readMessageBody(request: Request): Promise<BodyResult> {
   return { ok: true, content: body.data.content };
 }
 
-// Nova tentativa da Unit of Work inteira só em P2002 (índice único; a nova tentativa relê o estado).
-async function withUniqueRetry<T>(run: () => Promise<T>): Promise<T> {
+// Nova tentativa da Unit of Work inteira, até MAX_UNIQUE_ATTEMPTS, só quando o classificador aceita o
+// erro (a nova tentativa relê o estado e só começa depois do rollback completo da anterior). UoW 1: todo
+// P2002 (F7c). UoW 2: só o P2002 de posição da mensagem (F8a-2); P2002 em ConversationTicket,
+// ConversationTicketInteraction, DecisionRecord ou Message.decisionRecordId é defeito, e metadados
+// ausentes ou desconhecidos não justificam nova tentativa: 500 e registro.
+async function withRetry<T>(run: () => Promise<T>, retryable: (failure: unknown) => boolean): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
       return await run();
     } catch (failure) {
-      if (!isUniqueViolation(failure) || attempt >= MAX_UNIQUE_ATTEMPTS) throw failure;
+      if (!retryable(failure) || attempt >= MAX_UNIQUE_ATTEMPTS) throw failure;
     }
   }
 }
@@ -163,8 +167,9 @@ async function runMessageTurn(request: Request, deps: PostMessageDeps, employeeI
   let conversation: Conversation;
   let employeeMessage: Message;
   try {
-    const started = await withUniqueRetry(() =>
-      deps.unitOfWork.execute((repos) => startEmployeeTurn(repos, { ownerEmployeeId: employeeId, content }, { clock: deps.clock, ids: deps.ids })),
+    const started = await withRetry(
+      () => deps.unitOfWork.execute((repos) => startEmployeeTurn(repos, { ownerEmployeeId: employeeId, content }, { clock: deps.clock, ids: deps.ids })),
+      isUniqueViolation,
     );
     if (started.kind === "NOT_AI_ACTIVE") return error(409, MESSAGE_ROUTE_MESSAGES.notActive);
     conversation = started.conversation;
@@ -204,12 +209,15 @@ async function runMessageTurn(request: Request, deps: PostMessageDeps, employeeI
     return error(499, MESSAGE_ROUTE_MESSAGES.cancelled);
   }
 
-  // UoW 2, sem o sinal da requisição. Tudo é calculado dentro da tentativa.
+  // UoW 2, sem o sinal da requisição. Instante único do turno (F8a-2): calculado uma vez, antes das
+  // tentativas, e reaproveitado no createdAt do DecisionRecord e da mensagem, no linkedAt e no
+  // occurredAt do VIEWED. Ids, política, anexos e registros são recalculados em cada tentativa.
+  const createdAt = deps.clock.now().toISOString();
   let agentMessage: Message;
   try {
-    agentMessage = await withUniqueRetry(() =>
-      deps.unitOfWork.execute(async ({ conversations, messages, decisionRecords }) => {
-        const createdAt = deps.clock.now().toISOString();
+    agentMessage = await withRetry(
+      () =>
+      deps.unitOfWork.execute(async ({ conversations, messages, decisionRecords, conversationTickets }) => {
         if (outcome.kind === "FAILED") {
           return messages.append({ id: deps.ids.generate(), conversationId: conversation.id, author: { type: "AGENT" }, content: POLICY_TEXTS.FALHA, attachments: [], createdAt });
         }
@@ -234,10 +242,25 @@ async function runMessageTurn(request: Request, deps: PostMessageDeps, employeeI
           attachments: decision.attachments,
           createdAt,
         });
+        // VIEWED (PW-13; F8a-2): só para os anexos TICKET da mensagem gravada, nunca pelo texto; no
+        // Bloco 4, no máximo um. O repositório confere a cadeia até o dono da conversa.
+        for (const attachment of message.attachments) {
+          if (attachment.kind !== "TICKET") continue;
+          await conversationTickets.recordInteraction({
+            id: deps.ids.generate(),
+            conversationId: conversation.id,
+            ticketId: attachment.refId,
+            type: "VIEWED",
+            decisionRecordId: record.id,
+            occurredAt: createdAt,
+            ownerEmployeeId: employeeId,
+          });
+        }
         // D12: o contexto só muda com a conversa em AI_ACTIVE; senão, a UoW inteira é desfeita.
         if ((await conversations.updateInteractionContextIfActive(conversation.id, decision.nextContext, createdAt)) !== 1) throw new ConversationChangedError();
         return message;
       }),
+      isMessagePositionConflict,
     );
   } catch (failure) {
     return persistenceFailure(deps, "UOW2", failure);

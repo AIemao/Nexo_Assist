@@ -70,6 +70,7 @@ model Conversation {
   openOwnerEmployeeId String?            @unique
   messages            Message[]
   decisionRecords     DecisionRecord[]
+  tickets             ConversationTicket[]
 
   @@index([ownerEmployeeId])
 }
@@ -115,6 +116,47 @@ model DecisionRecord {
   toolExecutions Json
   createdAt      DateTime
   message        Message?
+  interactions   ConversationTicketInteraction[]
 
   @@index([conversationId])
+}
+
+// DM §3.7 (F8a-2). Enum na ordem de CONVERSATION_TICKET_INTERACTION_TYPES (src/domain/conversation.ts).
+enum ConversationTicketInteractionType {
+  CREATED
+  UPDATED
+  REOPENED
+  VIEWED
+  HANDED_OFF
+}
+
+// DM §3.7 (F8a-2): associação conversa-chamado, (conversationId, ticketId) único. Nasce na primeira
+// interação efetiva; linkedAt é fornecido pelo web e nunca atualizado (sem default nem @updatedAt). O
+// ticketId é do ticket-service: sem FK entre os bancos (ADR-011).
+model ConversationTicket {
+  conversationId String
+  ticketId       String
+  linkedAt       DateTime
+  conversation   Conversation                    @relation(fields: [conversationId], references: [id], onDelete: Restrict)
+  interactions   ConversationTicketInteraction[]
+
+  @@id([conversationId, ticketId])
+}
+
+// DM §3.7 (F8a-2). decisionRecordId só em VIEWED, com (decisionRecordId, ticketId) único: os tipos
+// futuros sem decisionRecordId (NULL) não colidem no índice. operationExecutionId sem FK: a
+// OperationExecution entra no Bloco 5. No Bloco 4 o repositório só grava VIEWED.
+model ConversationTicketInteraction {
+  id                   String                            @id
+  conversationId       String
+  ticketId             String
+  type                 ConversationTicketInteractionType
+  operationExecutionId String?
+  decisionRecordId     String?
+  occurredAt           DateTime
+  link                 ConversationTicket                @relation(fields: [conversationId, ticketId], references: [conversationId, ticketId], onDelete: Restrict)
+  decisionRecord       DecisionRecord?                   @relation(fields: [decisionRecordId], references: [id], onDelete: Restrict)
+
+  @@unique([decisionRecordId, ticketId])
+  @@index([conversationId, ticketId])
 }

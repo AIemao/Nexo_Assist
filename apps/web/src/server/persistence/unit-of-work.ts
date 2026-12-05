@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { PrismaClient } from "../../generated/prisma/client";
 import { createConversationRepository, type ConversationRepository } from "./conversation-repository";
+import { createConversationTicketRepository, type ConversationTicketRepository } from "./conversation-ticket-repository";
 import { createDecisionRecordRepository, type DecisionRecordRepository } from "./decision-record-repository";
 import { createMessageRepository, type MessageRepository } from "./message-repository";
 import { readPrismaCode } from "./prisma-errors";
@@ -13,6 +14,7 @@ export interface UnitOfWorkRepositories {
   conversations: ConversationRepository;
   messages: MessageRepository;
   decisionRecords: DecisionRecordRepository;
+  conversationTickets: ConversationTicketRepository;
 }
 
 export interface UnitOfWork {
@@ -63,7 +65,7 @@ function isNoActiveTransaction(error: unknown): boolean {
 }
 
 // O que os repositórios recebem da transação.
-type TransactionClient = Pick<PrismaClient, "session" | "conversation" | "message" | "decisionRecord">;
+type TransactionClient = Pick<PrismaClient, "session" | "conversation" | "message" | "decisionRecord" | "conversationTicket" | "conversationTicketInteraction">;
 
 export interface UnitOfWorkOptions {
   // Preparação do banco esperada antes da primeira Unit of Work (o WAL, em database.ts).
@@ -104,6 +106,7 @@ export function createUnitOfWork(prisma: Pick<PrismaClient, "$transaction" | "$e
           conversations: createConversationRepository(tx),
           messages: createMessageRepository(tx),
           decisionRecords: createDecisionRecordRepository(tx),
+          conversationTickets: createConversationTicketRepository(tx),
         });
       const result = tail.then(
         () => run(inTransaction),

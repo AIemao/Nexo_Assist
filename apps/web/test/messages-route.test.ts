@@ -63,6 +63,7 @@ function instrument(inner: UnitOfWork) {
           conversations: wrap(repos.conversations, "conversations", ["create", "updateInteractionContext", "updateInteractionContextIfActive", "close"]),
           messages: wrap(repos.messages, "messages", ["append"]),
           decisionRecords: wrap(repos.decisionRecords, "decisionRecords", ["create"]),
+          conversationTickets: wrap(repos.conversationTickets, "conversationTickets", ["recordInteraction"]),
         }),
       );
     },

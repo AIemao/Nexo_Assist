@@ -9,6 +9,7 @@ import { systemClock, uuidGenerator } from "../runtime";
 import { createTicketServiceClient } from "../ticket-service/client";
 import { inFlightByEmployee } from "./in-flight";
 import type { PostMessageDeps } from "./post-message";
+import type { TicketSelectorDeps } from "./ticket-selector";
 
 // Dependências de produção da rota POST /api/messages. Os Agents e as tools são criados uma vez por
 // processo; construir não chama o modelo nem o ticket-service.
@@ -36,4 +37,13 @@ export function productionPostMessageDeps(): PostMessageDeps {
     inFlight: inFlightByEmployee,
     runTurn: (input) => runTurn(input, productionTurnDeps()),
   };
+}
+
+// Dependências de produção da rota GET /api/ticket-selectors/{refId} (F8a-2). Construir não chama o
+// ticket-service.
+let selectorTicketService: TicketSelectorDeps["ticketService"] | undefined;
+
+export function productionTicketSelectorDeps(): TicketSelectorDeps {
+  selectorTicketService ??= createTicketServiceClient({ baseUrl: requireConfig().ticketServiceUrl });
+  return { unitOfWork: getUnitOfWork(), clock: systemClock, ticketService: selectorTicketService, logError };
 }
