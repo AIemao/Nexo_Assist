@@ -107,6 +107,12 @@ São contratos do Bloco 4. O Bloco 4 precisa implementá-las e validá-las antes
   - `SD-INTERP-003`: em `problem` e `operatingSystem`, fragmento estruturado (o padrão `"chave":` seguido de valor JSON, ou um trecho balanceado que o `JSON.parse` aceita como objeto ou como array com string ou objeto), marcador de raciocínio, caractere inválido ou texto vazio. Chaves soltas em texto legítimo passam.
 - **Dependências para a F8:** com recuperação, o texto da fase 1 foi gerado sem os artigos recuperados e não pode ser tratado como resposta fundamentada neles; o par e o texto da leitura com resposta fora do contrato ou 4xx (rejeição técnica, distinta da falha que persiste depois do retry) ficam para a F8.
 
+**Atualização (2026-12-04, F8a do plano do web).** Nota posterior à decisão; as notas acima não mudam. Decisões do autor (2026-12-04):
+
+- **Verificação antes da leitura na `viewMyTicket`:** o `execute` só chama o ticket-service quando o argumento `ticketId` está confirmado na mensagem atual do funcionário (`03-agent-flow.md` v1.11, nota de 2026-12-04 na D25). Sem confirmação, o modelo recebe a negação constante `{ found: false }`, que já existia; um `ticket.id` devolvido diferente do argumento vira rejeição técnica, com `{ available: false }`. Nenhum dado de uma leitura não confirmada chega ao modelo, nem no turno nem no histórico.
+- **`nexo-agent-contract-v3`:** o comportamento observável da `viewMyTicket` mudou, sem mudar descrição, schema nem a estrutura dos resultados (D-1). O hash de `extensions/view-my-ticket.ts` não muda: ele cobre só os textos, o schema e as constantes do resultado, e a verificação fica fora dele (`tools/index.ts` e `tickets/ticket-reference.ts`). A allowlist registra a versão nova, com hash novo no manifesto. A mudança é permitida pela W8.4, porque nenhum cenário rodou com o modelo real. `PROMPT_VERSION` e D-1 a D-8 não mudam.
+- **Ambiente:** o Ollama local está na 0.40.19 (atualizou sozinho), desvio novo em relação à 0.40.17 registrada na nota de 2026-11-22. O digest do `qwen3:8b` é igual ao da referência (`500a1f06…8b41`), e a divisão de 37%/63% entre CPU e GPU é igual à deste ADR. A decisão sobre a versão fica para o início da F9.
+
 ## Alternativas consideradas
 
 ### A. `qwen3:4b-instruct` (Ollama local)

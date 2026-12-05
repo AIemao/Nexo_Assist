@@ -1,5 +1,5 @@
 import type { Message as MessageRow, PrismaClient } from "../../generated/prisma/client";
-import type { Message, MessageAuthor } from "../../domain/conversation";
+import type { Message, MessageAttachment, MessageAuthor } from "../../domain/conversation";
 import { attachmentsSchema } from "./json-schemas";
 
 export class InvalidMessageError extends Error {
@@ -13,6 +13,8 @@ export class InvalidMessageError extends Error {
 export interface MessageRepository {
   append(message: Message): Promise<Message>;
   listByConversation(conversationId: string): Promise<Message[]>;
+  // A mensagem ligada a um DecisionRecord (no máximo uma: decisionRecordId é único), ou undefined.
+  findByDecisionRecordId(decisionRecordId: string): Promise<Message | undefined>;
 }
 
 export function createMessageRepository(db: Pick<PrismaClient, "message">): MessageRepository {
@@ -20,6 +22,7 @@ export function createMessageRepository(db: Pick<PrismaClient, "message">): Mess
     async append(message) {
       const attachments = attachmentsSchema.safeParse(message.attachments);
       if (!attachments.success) throw new InvalidMessageError("attachments fora do contrato do DM §3.8");
+      if (!selectorMatchesDecision(attachments.data, message.decisionRecordId)) throw new InvalidMessageError("TICKET_SELECTOR sem o decisionRecordId da mensagem");
       const last = await db.message.aggregate({ where: { conversationId: message.conversationId }, _max: { position: true } });
       const row = await db.message.create({
         data: {
@@ -40,7 +43,17 @@ export function createMessageRepository(db: Pick<PrismaClient, "message">): Mess
       const rows = await db.message.findMany({ where: { conversationId }, orderBy: { position: "asc" } });
       return rows.map(toDomain);
     },
+
+    async findByDecisionRecordId(decisionRecordId) {
+      const row = await db.message.findUnique({ where: { decisionRecordId } });
+      return row === null ? undefined : toDomain(row);
+    },
   };
+}
+
+// DM §3.8 (PW-22): o refId do TICKET_SELECTOR é o id do DecisionRecord do turno, o mesmo da mensagem.
+function selectorMatchesDecision(attachments: readonly MessageAttachment[], decisionRecordId: string | undefined): boolean {
+  return attachments.every((attachment) => attachment.kind !== "TICKET_SELECTOR" || (decisionRecordId !== undefined && attachment.refId === decisionRecordId));
 }
 
 function authorColumns(author: MessageAuthor) {
@@ -71,6 +84,7 @@ function readAuthor(row: MessageRow): MessageAuthor {
 function toDomain(row: MessageRow): Message {
   const attachments = attachmentsSchema.safeParse(row.attachments);
   if (!attachments.success) throw new InvalidMessageError("attachments gravados fora do contrato do DM §3.8");
+  if (!selectorMatchesDecision(attachments.data, row.decisionRecordId ?? undefined)) throw new InvalidMessageError("TICKET_SELECTOR gravado sem o decisionRecordId da mensagem");
   return {
     id: row.id,
     conversationId: row.conversationId,

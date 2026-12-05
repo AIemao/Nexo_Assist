@@ -10,6 +10,9 @@ import type { TechnicalReason, ToolExecutionRecorder, ToolExecutionStatus } from
 export interface TurnToolContext {
   actor: EmployeeActor;
   messages: readonly ConversationText[];
+  // Texto persistido da mensagem atual do funcionário: única fonte da confirmação do chamado pedido
+  // na viewMyTicket (F8a-1).
+  currentEmployeeText: string;
   recorder: ToolExecutionRecorder;
 }
 
@@ -45,7 +48,9 @@ export const READ_UNAVAILABLE = Object.freeze({ available: false } as const);
 
 // Envoltório do execute das tools do produto: marca a entrada e guarda o outcome por toolCallId (o
 // registro de toolExecutions usa os dois). Ao modelo vai só o result.
-export async function runTool<O extends { status: ToolExecutionStatus; result: unknown; reason?: TechnicalReason }>(
+export async function runTool<
+  O extends { status: ToolExecutionStatus; result: unknown; reason?: TechnicalReason; unverified?: true; rejectedByApplicability?: readonly string[] },
+>(
   context: unknown,
   run: (turn: TurnToolContext) => Promise<O> | O,
   capture?: ReadToolCapture,
@@ -78,7 +83,11 @@ export async function runTool<O extends { status: ToolExecutionStatus; result: u
     toolCallId,
     outcome.status === "FAILED"
       ? { status: "FAILED", detail: "OUTCOME_FAILED", ...(outcome.reason === undefined ? {} : { technicalReason: outcome.reason }) }
-      : { status: outcome.status },
+      : {
+          status: outcome.status,
+          ...(outcome.unverified === true ? { unverified: true as const } : {}),
+          ...(outcome.rejectedByApplicability === undefined ? {} : { rejectedByApplicability: outcome.rejectedByApplicability }),
+        },
   );
   return outcome.result;
 }

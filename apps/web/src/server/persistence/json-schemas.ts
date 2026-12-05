@@ -23,13 +23,20 @@ export const collectedDataSchema = z.strictObject({
   reason: z.string().optional(),
 });
 
-// DM §3.8, Message.attachments: ordem preservada.
-export const attachmentsSchema = z.array(
+// DM §3.8, Message.attachments: ordem preservada. Regras por tipo do Bloco 4 (DM v2.21; F8a-1): no máximo
+// um TICKET e um TICKET_SELECTOR por mensagem, nunca os dois juntos; só a referência, nenhum dado do
+// chamado. O refId do TICKET_SELECTOR é conferido contra o decisionRecordId no repositório.
+const countOf = (attachments: readonly { kind: string }[], kind: string) => attachments.filter((attachment) => attachment.kind === kind).length;
+const attachmentItemsSchema = z.array(
   z.strictObject({
     kind: z.enum(MESSAGE_ATTACHMENT_KINDS),
     refId: z.string().min(1),
   }),
 );
+export const attachmentsSchema = attachmentItemsSchema
+  .refine((attachments) => countOf(attachments, "TICKET") <= 1, { message: "mais de um anexo TICKET" })
+  .refine((attachments) => countOf(attachments, "TICKET_SELECTOR") <= 1, { message: "mais de um anexo TICKET_SELECTOR" })
+  .refine((attachments) => countOf(attachments, "TICKET") === 0 || countOf(attachments, "TICKET_SELECTOR") === 0, { message: "TICKET e TICKET_SELECTOR juntos" });
 
 // DM §3.12, DecisionRecord: documentos Json validados na gravação e na leitura (plano T4; F7c).
 // interpretation: o mesmo schema estrito da fase 2 (src/domain/interpretation.ts), com o intent dentro.

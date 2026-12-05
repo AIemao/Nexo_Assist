@@ -1,9 +1,9 @@
 {
-  "agentContractVersion": "nexo-agent-contract-v2",
+  "agentContractVersion": "nexo-agent-contract-v3",
   "description": "Extensões do contrato do agent fora da linha de base da V4 (W8.3; PW-8). Sem hash de si mesmo.",
   "files": {
     "src/server/agent/extensions/allowlist.json": {
-      "sha256": "4b2d44d857d577bf6ba652933ecc770914f794a9d99d40bf01b0bd5ac95adcde"
+      "sha256": "ae9c5be140410044f12c0933775318dd1e1e7d664069f7c4418ecc50f65f59d6"
     },
     "src/server/agent/extensions/view-my-ticket.ts": {
       "sha256": "43ad892b2fb52c7fc2d5e54619054ee80261e151c2eceeb2f9df5788916485ed"

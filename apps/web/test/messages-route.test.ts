@@ -8,7 +8,7 @@ import { runTurn, type TurnInput, type TurnOutcome } from "../src/server/agent/t
 import { startEmployeeTurn } from "../src/server/conversation/conversation-service";
 import { createInFlightTurns } from "../src/server/conversation/in-flight";
 import { handlePostMessage, MESSAGE_ROUTE_MESSAGES, type PostMessageDeps } from "../src/server/conversation/post-message";
-import { PRE_POLICY_TEXTS } from "../src/server/conversation/pre-policy";
+import { POLICY_TEXTS } from "../src/server/conversation/policy-texts";
 import { bundledArticleRepository } from "../src/server/knowledge/articles";
 import type { ErrorLogRecord } from "../src/server/observability/error-log";
 import { readPrismaCode } from "../src/server/persistence/prisma-errors";
@@ -60,9 +60,10 @@ function instrument(inner: UnitOfWork) {
       return inner.execute((repos: UnitOfWorkRepositories) =>
         work({
           sessions: wrap(repos.sessions, "sessions", ["create", "revoke", "deleteExpiredBefore"]),
-          conversations: wrap(repos.conversations, "conversations", ["create", "updateInteractionContext", "close"]),
+          conversations: wrap(repos.conversations, "conversations", ["create", "updateInteractionContext", "updateInteractionContextIfActive", "close"]),
           messages: wrap(repos.messages, "messages", ["append"]),
           decisionRecords: wrap(repos.decisionRecords, "decisionRecords", ["create"]),
+          conversationTickets: wrap(repos.conversationTickets, "conversationTickets", ["recordInteraction"]),
         }),
       );
     },
@@ -295,13 +296,18 @@ describe("turno concluído", () => {
     // Só os campos públicos: nada de policy, fatos, interpretação, diagnóstico ou PRE_POLICY.
     expect(Object.keys(body).sort()).toStrictEqual(["agentMessage", "conversationId", "employeeMessage"]);
     expect(Object.keys(body["employeeMessage"] as object).sort()).toStrictEqual(["createdAt", "id"]);
-    expect(Object.keys(body["agentMessage"] as object).sort()).toStrictEqual(["content", "createdAt", "id"]);
-    expect((body["agentMessage"] as { content: string }).content).toBe("Atendemos das 8h às 18h.");
-    expect(JSON.stringify(body)).not.toMatch(/policy|PRE_POLICY|facts|interpretation|toolExecutions|appliedRules/);
-    // Escritas: sessão (1), UoW 1 (conversa e mensagem), nada durante o turno, UoW 2 (decisão e mensagem).
+    // F8a-1: attachments sempre presente ([] quando não há).
+    expect(Object.keys(body["agentMessage"] as object).sort()).toStrictEqual(["attachments", "content", "createdAt", "id"]);
+    expect((body["agentMessage"] as { attachments: unknown }).attachments).toStrictEqual([]);
+    // Complemento B em todo ANSWER + KNOWLEDGE_ARTICLE.
+    expect((body["agentMessage"] as { content: string }).content).toBe(`Atendemos das 8h às 18h.
+
+${POLICY_TEXTS.COMPLEMENTO_KB}`);
+    expect(JSON.stringify(body)).not.toMatch(/policy|PRE_POLICY|facts|interpretation|toolExecutions|appliedRules|evidence/);
+    // Escritas: UoW 1 (conversa e mensagem), nada durante o turno, UoW 2 (decisão, mensagem e contexto).
     expect(writesBeforeTurn).toBe(2);
     expect(writesAfterTurn).toBe(writesBeforeTurn);
-    expect(instrumented.counts.writes).toBe(4);
+    expect(instrumented.counts.writes).toBe(5);
     const record = await db.prisma.decisionRecord.findFirstOrThrow();
     expect(record.policy).toStrictEqual({ outcome: "ANSWER", reasonCode: "KNOWLEDGE_ARTICLE", appliedRules: [] });
     expect(record.evidence).toStrictEqual([{ type: "ARTICLE", referenceId: "ART-HORARIO" }]);
@@ -329,7 +335,7 @@ describe("turno concluído", () => {
     ticketService.script([{ status: 400, body: { code: "X" } }]);
     ollama.script([toolCalls(["A1", "listMyTickets", {}]), text("fim"), text(interp("LIST_MY_TICKETS"))]);
     const response = await send(deps(), { content: "Quais são meus chamados?" });
-    expect(((await response.json()) as { agentMessage: { content: string } }).agentMessage.content).toBe(PRE_POLICY_TEXTS.CONSULTA_FALHOU);
+    expect(((await response.json()) as { agentMessage: { content: string } }).agentMessage.content).toBe(POLICY_TEXTS.CONSULTA_FALHOU);
     expect((await db.prisma.decisionRecord.findFirstOrThrow()).policy).toMatchObject({ outcome: "ANSWER", reasonCode: "TOOL_FAILURE" });
   });
 });
@@ -339,9 +345,9 @@ describe("falhas, mensagens abandonadas e histórico", () => {
     ollama.script([text("fim"), text("não é JSON")]);
     const failed = await send(deps(), { content: "Primeira." });
     expect(failed.status).toBe(200);
-    expect(((await failed.json()) as { agentMessage: { content: string } }).agentMessage.content).toBe(PRE_POLICY_TEXTS.FALHA);
+    expect(((await failed.json()) as { agentMessage: { content: string } }).agentMessage.content).toBe(POLICY_TEXTS.FALHA);
     expect(await db.prisma.decisionRecord.count()).toBe(0);
-    expect((await messagesInDb())[1]).toMatchObject({ authorType: "AGENT", decisionRecordId: null, content: PRE_POLICY_TEXTS.FALHA });
+    expect((await messagesInDb())[1]).toMatchObject({ authorType: "AGENT", decisionRecordId: null, content: POLICY_TEXTS.FALHA });
     ollama.script([text("ok"), text(interp("CLARIFY"))]);
     await send(deps(), { content: "Segunda." });
     const roles = (ollama.requests[0]?.body["messages"] as Record<string, unknown>[]).map((m) => [m["role"], m["content"]]);

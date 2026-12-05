@@ -46,11 +46,13 @@ export async function runTurn(options: TurnOptions): Promise<TurnRun> {
     logError: options.logError ?? (() => {}),
   });
   const agents = createPhaseAgents(options.ollama.baseUrl, tools);
-  const messages = toMessages(options.history ?? [], options.input ?? "Qual é o horário de atendimento do service desk?");
+  const input = options.input ?? "Qual é o horário de atendimento do service desk?";
+  const messages = toMessages(options.history ?? [], input);
   const phase1 = await runPhase1({
     agent: agents.phase1,
     messages,
-    turn: { actor: SESSION_ACTOR, messages: options.messages ?? [] },
+    // A mensagem atual é o input: a viewMyTicket só lê o chamado confirmado nela (F8a-1).
+    turn: { actor: SESSION_ACTOR, messages: options.messages ?? [], currentEmployeeText: input },
     toolNames: AGENT_TOOL_NAMES,
     ...(options.clock === undefined ? {} : { clock: options.clock }),
   });

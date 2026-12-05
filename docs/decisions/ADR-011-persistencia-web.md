@@ -102,6 +102,15 @@ Usar a memória ou o storage do Mastra como fonte das mensagens e do estado. Rej
 - **Correção do R-W4 do plano do web:** o `requestTimeout` do servidor HTTP do Node (padrão de 300 s) limita a recepção da requisição, não a execução do handler. Um handler de 310 s não foi cortado no experimento; um corpo enviado devagar foi cortado com 408. O risco de tempo do turno fica no cliente e num eventual proxy, não no servidor do Next.js (ADR-013, nota de 2026-11-30).
 - **Evidência:** `apps/web/test/unit-of-work-safety.test.ts` (WAL, ordem do lock, ROLLBACK limpo, conexão indisponível, falha real no `COMMIT` com o adapter e recuperação, Unit of Work aninhada, posição sob concorrência com um segundo processo).
 
+**Atualização (2026-12-04, medição do R-W4).** Nota posterior à decisão; o texto acima não muda. Medição do autor em 2026-12-04, no SC-02, com `next start`, Node 26.13.0 e Ollama 0.40.19, de 3 a 5 medições por situação:
+
+- turno com o modelo e o prompt aquecidos: 36,6 s sem turno anterior, 38,8 s com um turno anterior e 45,0 s com dois;
+- primeiro turno depois de carregar o modelo, sem recarga: 62,0 s, cerca de 23 s a mais que o turno equivalente aquecido, pelo processamento do prompt de sistema e das tools do zero;
+- o modelo carregado pela API nativa serve o caminho compatível com OpenAI sem recarregar;
+- o primeiro turno da primeira rodada levou 98,8 s; cerca de 36 s dessa diferença não foram explicados (hipótese não verificada: o modelo foi carregado durante o turno);
+- nenhuma medição passou pela recuperação da D25;
+- nenhum ajuste de tempo foi feito.
+
 ## Consequências
 
 **Positivas**

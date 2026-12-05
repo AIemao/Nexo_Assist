@@ -6,7 +6,8 @@ import { failureReasonOf, type TicketReadContext, type TicketReadDeps, type Tick
 
 // Execução da viewMyTicket (desvio D-1 da W8.3; plano PW-8; AF D17). O schema de entrada (estrito) é o
 // do A5 e valida os argumentos antes (F7). O contrato HTTP não define formato de id (§9.2): id
-// malformado vai ao ticket-service, que nega com o mesmo 404 TICKET_NOT_FOUND.
+// malformado vai ao ticket-service, que nega com o mesmo 404 TICKET_NOT_FOUND. A confirmação do
+// chamado pedido (F8a-1) acontece antes, no execute da tool (tools/index.ts).
 export type ViewMyTicketArgs = z.infer<typeof viewMyTicketInputSchema>;
 
 export interface ViewedTicket {
@@ -45,6 +46,9 @@ export async function executeViewMyTicket(
     if (response.kind === "unavailable") throw new TicketServiceUnavailableError();
     if (response.kind === "rejected") throw new TicketServiceRejectedError();
     const t = response.ticket;
+    // Chamado devolvido com outro id: defeito de integração (F8a-1), rejeição técnica; ao modelo vai só
+    // { available: false }, sem nenhum dado do chamado.
+    if (t.id !== args.ticketId) throw new TicketServiceRejectedError();
     // Projeção do A5, nesta ordem; resolvedAt só quando o ticket-service o envia (RESOLVED).
     const ticket: ViewedTicket = {
       id: t.id,

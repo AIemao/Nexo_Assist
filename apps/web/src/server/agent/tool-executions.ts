@@ -66,11 +66,17 @@ export type ToolFailureDetail = "OUTCOME_FAILED" | "EXECUTE_EXCEPTION" | "VALIDA
 // resposta que o BFF não deveria provocar (4xx, corpo fora do contrato), sem retry.
 export type TechnicalReason = "UNAVAILABLE" | "REJECTED";
 
+// UNVERIFIED (F8a-1): leitura da viewMyTicket com argumento não confirmado na mensagem atual do
+// funcionário. Status SUCCESS, sem chamada ao ticket-service; o modelo recebeu { found: false }. Separa
+// esse caso da negação do ticket-service, sempre associado à execução exata (toolCallId).
+// rejectedByApplicability (F8a-1): ids dos artigos que o filtro de aplicabilidade tirou do resultado
+// de uma searchArticles SUCCESS (SD-KB-001). Nada disso vai ao modelo, à evidence ou ao funcionário.
 export interface ToolDiagnostics {
   failureKind?: ToolFailureKind;
-  detail?: ToolFailureDetail;
+  detail?: ToolFailureDetail | "UNVERIFIED";
   technicalReason?: TechnicalReason;
   argumentsRepaired?: true;
+  rejectedByApplicability?: string[];
 }
 
 // Outcome entregue pelo execute das tools do produto (runTool).
@@ -78,6 +84,9 @@ export interface ExecuteOutcome {
   status: ToolExecutionStatus;
   detail?: "OUTCOME_FAILED" | "EXECUTE_EXCEPTION";
   technicalReason?: TechnicalReason;
+  // Só com status SUCCESS (F8a-1).
+  unverified?: true;
+  rejectedByApplicability?: readonly string[];
 }
 
 export interface RecordedTurnTools {
@@ -300,6 +309,11 @@ export class ToolExecutionRecorder {
               diagnostic.failureKind = "TECHNICAL";
               diagnostic.detail = outcome.detail ?? "OUTCOME_FAILED";
               if (outcome.technicalReason !== undefined) diagnostic.technicalReason = outcome.technicalReason;
+            } else {
+              if (outcome.unverified === true) diagnostic.detail = "UNVERIFIED";
+              if (outcome.rejectedByApplicability !== undefined && outcome.rejectedByApplicability.length > 0) {
+                diagnostic.rejectedByApplicability = [...outcome.rejectedByApplicability];
+              }
             }
           } else if (isValidationRefusal(result)) {
             // Recusa de validação do Mastra: hooks vistos, execute não entrou, nenhum tool-error.
