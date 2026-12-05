@@ -201,7 +201,7 @@ export async function runTurn(input: TurnInput, deps: TurnDeps): Promise<TurnOut
     const generated = await generatePhase1({
       agent: deps.agents.phase1,
       messages,
-      turn: { actor: input.actor, messages: input.persistedMessages },
+      turn: { actor: input.actor, messages: input.persistedMessages, currentEmployeeText: input.input },
       toolNames: AGENT_TOOL_NAMES,
       clock,
       signal,
@@ -262,7 +262,9 @@ export async function runTurn(input: TurnInput, deps: TurnDeps): Promise<TurnOut
         // result: o que vai ao modelo na segunda fase 2, com as chaves na ordem em que o Mastra envia.
         const result = sortKeysDeep(asJson(codeOutcome.result));
         executions = [...executions, { ...base, status: "SUCCESS", result }];
-        diagnostics = [...(diagnostics ?? []), {}];
+        // SD-KB-001 (F8a-1): os rejeitados pelo filtro, só no diagnóstico em memória.
+        const rejected = codeOutcome.meta.rejectedByApplicability;
+        diagnostics = [...(diagnostics ?? []), rejected.length > 0 ? { rejectedByApplicability: [...rejected] } : {}];
         const toolCallId = `code-${sequence}`;
         codePair = [
           { role: "assistant", content: [{ type: "tool-call", toolCallId, toolName: "searchArticles", input: { query } }] },

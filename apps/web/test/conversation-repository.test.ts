@@ -8,6 +8,7 @@ import {
   type Message,
 } from "../src/domain/conversation";
 import { ConversationNotOpenError, InvalidConversationError } from "../src/server/persistence/conversation-repository";
+import { attachmentsSchema } from "../src/server/persistence/json-schemas";
 import { InvalidMessageError } from "../src/server/persistence/message-repository";
 import { createUnitOfWork, type UnitOfWork } from "../src/server/persistence/unit-of-work";
 import { createTestDatabase, type TestDatabase } from "./support/test-database";
@@ -104,6 +105,19 @@ describe("repositório de conversa (DM v2.19 §3.5; AF §3)", () => {
     expect(reread?.interactionContext).toStrictEqual({ flow: "NONE", stage: "IDLE" });
   });
 
+  it("updateInteractionContextIfActive (F8a-1): atualiza só em AI_ACTIVE e devolve a contagem; combinação inválida é recusada", async () => {
+    await uow.execute(({ conversations }) => conversations.create(conversation()));
+    const selecting = { flow: "TICKET_LOOKUP", stage: "SELECTING_TICKET", targetTicketId: "INC-1" } as const;
+    expect(await uow.execute(({ conversations }) => conversations.updateInteractionContextIfActive("conv-1", selecting, NOW))).toBe(1);
+    expect((await uow.execute(({ conversations }) => conversations.findById("conv-1")))?.interactionContext).toStrictEqual(selecting);
+    await database.prisma.conversation.update({ where: { id: "conv-1" }, data: { status: "WAITING_ANALYST" } });
+    expect(await uow.execute(({ conversations }) => conversations.updateInteractionContextIfActive("conv-1", { flow: "NONE", stage: "IDLE" }, NOW))).toBe(0);
+    expect((await uow.execute(({ conversations }) => conversations.findById("conv-1")))?.interactionContext).toStrictEqual(selecting);
+    await expect(uow.execute(({ conversations }) => conversations.updateInteractionContextIfActive("conv-1", { flow: "NONE", stage: "SELECTING_TICKET" }, NOW))).rejects.toThrow(
+      InvalidConversationError,
+    );
+  });
+
   it("recusa criar com assignedAnalystId fora de ANALYST_ACTIVE (DM §7.2)", async () => {
     await expect(
       uow.execute(({ conversations }) => conversations.create(conversation({ assignedAnalystId: "ANALYST-1" }))),
@@ -190,10 +204,8 @@ describe("repositório de mensagem (DM v2.19 §3.8)", () => {
     const agent = message("m2", {
       author: { type: "AGENT" },
       decisionRecordId: "dr-1",
-      attachments: [
-        { kind: "TICKET_SELECTOR", refId: "dr-1" },
-        { kind: "TICKET", refId: "INC-1" },
-      ],
+      // F8a-1: no máximo um TICKET e um TICKET_SELECTOR, nunca juntos.
+      attachments: [{ kind: "TICKET_SELECTOR", refId: "dr-1" }],
     });
     await uow.execute(({ messages }) => messages.append(message("m1")));
     // F7c: decisionRecordId tem FK; o DecisionRecord precisa existir.
@@ -225,5 +237,54 @@ describe("repositório de mensagem (DM v2.19 §3.8)", () => {
     await expect(
       uow.execute(({ messages }) => messages.append(message("m1", { attachments: JSON.parse('[{"kind":"CARD","refId":"x"}]') }))),
     ).rejects.toThrow(InvalidMessageError);
+  });
+
+  // Regras por tipo do Bloco 4 (F8a-1; DM v2.21), na gravação e na leitura.
+  const record = (id: string) =>
+    uow.execute(({ decisionRecords }) =>
+      decisionRecords.create({
+        id,
+        conversationId: "conv-1",
+        interpretation: { intent: "LIST_MY_TICKETS", confidence: "HIGH", entities: {}, missingFields: [] },
+        policy: { outcome: "ANSWER", reasonCode: "INFORMATION_REQUEST", appliedRules: [] },
+        evidence: [{ type: "TICKET", referenceId: "INC-1" }],
+        toolExecutions: [],
+        createdAt: "2026-11-30T12:00:00.000Z",
+      }),
+    );
+
+  it.each([
+    ["dois TICKET", [{ kind: "TICKET", refId: "INC-1" }, { kind: "TICKET", refId: "INC-2" }]],
+    ["dois TICKET_SELECTOR", [{ kind: "TICKET_SELECTOR", refId: "dr-1" }, { kind: "TICKET_SELECTOR", refId: "dr-1" }]],
+    ["TICKET e TICKET_SELECTOR juntos", [{ kind: "TICKET_SELECTOR", refId: "dr-1" }, { kind: "TICKET", refId: "INC-1" }]],
+  ] as const)("attachmentsSchema recusa %s", (_label, attachments) => {
+    expect(attachmentsSchema.safeParse(attachments).success).toBe(false);
+  });
+
+  it("attachmentsSchema aceita um TICKET ou um TICKET_SELECTOR, só com kind e refId", () => {
+    expect(attachmentsSchema.safeParse([{ kind: "TICKET", refId: "INC-1" }]).success).toBe(true);
+    expect(attachmentsSchema.safeParse([{ kind: "TICKET_SELECTOR", refId: "dr-1" }]).success).toBe(true);
+    expect(attachmentsSchema.safeParse([{ kind: "TICKET", refId: "INC-1", title: "x" }]).success).toBe(false);
+  });
+
+  it("TICKET_SELECTOR com refId diferente do decisionRecordId da mensagem, ou sem decisionRecordId, é recusado na gravação", async () => {
+    await record("dr-1");
+    await expect(
+      uow.execute(({ messages }) => messages.append(message("m1", { author: { type: "AGENT" }, decisionRecordId: "dr-1", attachments: [{ kind: "TICKET_SELECTOR", refId: "dr-2" }] }))),
+    ).rejects.toThrow(InvalidMessageError);
+    await expect(uow.execute(({ messages }) => messages.append(message("m1", { author: { type: "AGENT" }, attachments: [{ kind: "TICKET_SELECTOR", refId: "dr-1" }] })))).rejects.toThrow(
+      InvalidMessageError,
+    );
+    expect(await database.prisma.message.count()).toBe(0);
+  });
+
+  it("anexos gravados fora das regras (escrita fora do repositório) são recusados na leitura", async () => {
+    await record("dr-1");
+    const row = { conversationId: "conv-1", authorType: "AGENT" as const, content: "x", createdAt: new Date() };
+    await database.prisma.message.create({ data: { ...row, id: "m1", position: 1, decisionRecordId: "dr-1", attachments: [{ kind: "TICKET_SELECTOR", refId: "outro" }] } });
+    await expect(uow.execute(({ messages }) => messages.listByConversation("conv-1"))).rejects.toThrow(InvalidMessageError);
+    await database.prisma.message.deleteMany();
+    await database.prisma.message.create({ data: { ...row, id: "m2", position: 1, attachments: [{ kind: "TICKET", refId: "INC-1" }, { kind: "TICKET", refId: "INC-2" }] } });
+    await expect(uow.execute(({ messages }) => messages.listByConversation("conv-1"))).rejects.toThrow(InvalidMessageError);
   });
 });

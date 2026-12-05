@@ -67,6 +67,11 @@ Decisão do autor (2026-11-21).
   - Sem nova tentativa em P1008 ou `SQLITE_BUSY`: falha limpa, 500.
 - **Tempo do turno:** o `requestTimeout` do servidor HTTP do Node limita a recepção da requisição, não a execução do handler; um turno longo não é cortado pelo servidor. O risco de tempo fica no cliente e num eventual proxy (ADR-011, nota de 2026-11-30, correção do R-W4).
 
+**Atualização (2026-12-04, F8a do plano do web).** Nota posterior à decisão; o texto acima não muda. Decisões do autor (2026-12-04) sobre o `POST /api/messages`:
+
+- **Anexos na resposta:** `agentMessage` ganha `attachments: [{ kind, refId }]`, sempre presente (`[]` quando não há). Só acrescenta campos. Os anexos são referências, sem dado do chamado: `TICKET_SELECTOR` com o id do `DecisionRecord` do turno e `TICKET` com o `ticketId` (DM v2.21 §3.8).
+- **UoW 2 altera a `Conversation`:** a partir da F8a, a UoW 2 grava o `DecisionRecord`, a mensagem com os anexos e o contexto da conversa na mesma transação, com uma atualização condicional (só com a conversa em `AI_ACTIVE`). Se a atualização não afetar a conversa esperada, nada é gravado e a rota responde **409** com `{ message }` ("Esta conversa não está mais com o assistente."), sem detalhes internos. Numa nova tentativa permitida (P2002), id, política, anexos e mensagem são recalculados do zero. O turno com falha continua só com a mensagem de texto fixo, sem tocar a conversa.
+
 ## Alternativas consideradas
 
 ### A. Pages Router

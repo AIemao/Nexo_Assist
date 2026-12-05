@@ -33,6 +33,8 @@ export interface ConversationRepository {
   // Lança P2002 do Prisma se o funcionário já tiver uma conversa não encerrada.
   create(conversation: Conversation): Promise<Conversation>;
   updateInteractionContext(id: string, context: InteractionContext, updatedAt: string): Promise<Conversation>;
+  // Só com a conversa em AI_ACTIVE (D12; F8a-1): devolve quantas conversas foram atualizadas (0 ou 1).
+  updateInteractionContextIfActive(id: string, context: InteractionContext, updatedAt: string): Promise<number>;
   close(id: string, resolutionSource: ResolutionSource, closedAt: string): Promise<Conversation>;
 }
 
@@ -78,6 +80,19 @@ export function createConversationRepository(db: Pick<PrismaClient, "conversatio
         },
       });
       return toDomain(row);
+    },
+
+    async updateInteractionContextIfActive(id, context, updatedAt) {
+      validateContext(context);
+      const result = await db.conversation.updateMany({
+        where: { id, status: "AI_ACTIVE" },
+        data: {
+          ...contextColumns(context),
+          ...(context.collectedData === undefined ? { collectedData: Prisma.DbNull } : {}),
+          updatedAt: new Date(updatedAt),
+        },
+      });
+      return result.count;
     },
 
     async close(id, resolutionSource, closedAt) {

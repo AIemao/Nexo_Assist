@@ -358,6 +358,8 @@ describe("leituras: R1–R4 (com TECHNICAL_REJECTION)", () => {
     ticketService.script([{ status: 200, body: DETAIL_A1 }, { status: 503 }]);
     const outcome = completed(
       await turn({
+        // F8a-1: os dois chamados confirmados na mensagem atual (forma a).
+        input: `Quero ver o chamado ${DETAIL_A1.id} e o chamado INC-2.`,
         script: [toolCalls(["A1", "viewMyTicket", { ticketId: DETAIL_A1.id }], ["B1", "viewMyTicket", { ticketId: "INC-2" }], ["C1", "viewMyTicket", { ticketId: "INC-2", x: 1 }]), text("fim"), text(interp("VIEW_TICKET"))],
       }),
     );
@@ -385,7 +387,7 @@ describe("T6: exceção inesperada nas tools de leitura (decisão de 2026-11-29)
     ["searchArticles", "knowledge", toolCalls(["A1", "searchArticles", { query: "horario" }])],
     ["listMyTickets", "tickets", toolCalls(["A1", "listMyTickets", {}])],
     ["viewMyTicket", "tickets", toolCalls(["A1", "viewMyTicket", { ticketId: "INC-1" }])],
-  ] as const)("%s: { available: false }, FAILED com EXECUTE_EXCEPTION e registro só de tipo", async (_tool, context, call) => {
+  ] as const)("%s: { available: false }, FAILED com EXECUTE_EXCEPTION e registro só de tipo", async (tool, context, call) => {
     // O registro do erro lança na primeira chamada (dentro da função da F5/F6): a exceção escapa da
     // execução e o runTool a captura; o segundo registro (o do runTool) funciona.
     const records: unknown[] = [];
@@ -393,6 +395,8 @@ describe("T6: exceção inesperada nas tools de leitura (decisão de 2026-11-29)
     const outcome = completed(
       await turn({
         script: [call, text("fim"), text(interp("CLARIFY"))],
+        // F8a-1: a viewMyTicket só lê o chamado confirmado na mensagem atual.
+        ...(tool === "viewMyTicket" ? { input: "Qual o status do chamado INC-1?" } : {}),
         articles: failingArticles,
         ticketService: { listMyTickets: async () => ({ kind: "unavailable" }), viewTicket: async () => ({ kind: "unavailable" }) },
         logError: (record) => {

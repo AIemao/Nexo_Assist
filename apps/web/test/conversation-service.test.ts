@@ -46,6 +46,7 @@ function fakeUnitOfWork(script: { reads: (Conversation | undefined)[]; creates: 
     },
     findById: unused,
     updateInteractionContext: unused,
+    updateInteractionContextIfActive: unused,
     close: unused,
   };
   const sessions: SessionRepository = { create: unused, findByTokenHash: unused, revoke: unused, deleteExpiredBefore: unused, count: unused };

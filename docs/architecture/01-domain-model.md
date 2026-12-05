@@ -1,6 +1,6 @@
 # 01 — Domain Model
 
-> Artefato do Bloco 1, **versão 2.20** (ver seção 14, Histórico de versões).
+> Artefato do Bloco 1, **versão 2.21** (ver seção 14, Histórico de versões).
 >
 > **Hierarquia das fontes:** este documento é a **fonte da verdade do domínio**; o `README.md` é a **fonte da verdade do projeto**.
 >
@@ -399,6 +399,9 @@ interface Message {
   - Antes de usar as evidências, o BFF verifica que o `DecisionRecord` pertence à mesma conversa da mensagem que contém o anexo e que essa conversa pertence ao funcionário autenticado na sessão. O `refId` não concede autorização nem permite acessar decisões de outra conversa.
   - **Recuperação:** o BFF carrega o `DecisionRecord`, usa só as evidências `TICKET` como allowlist e busca os dados atuais no ticket-service com a identidade da sessão. Nunca usa uma listagem irrestrita como fonte. A identidade vem da sessão, nunca do `refId` nem do navegador.
   - **Sem snapshot no Bloco 4:** os dados são os atuais. Reproduzir o conteúdo histórico exigiria snapshot (futuro).
+- **[Premissa] `TICKET` e limite de anexos no Bloco 4 (v2.21).** Decisão do autor (2026-12-04), na F8a do plano do web. Nota posterior; as regras acima não mudam.
+  - O `refId` do anexo `TICKET` é o `ticketId` do chamado (a referência do recurso do ticket-service), sem nenhum dado do chamado no anexo.
+  - No Bloco 4, uma mensagem tem no máximo um `TICKET` e no máximo um `TICKET_SELECTOR`, nunca os dois juntos.
 
 ### 3.9 TicketEvent
 
@@ -732,6 +735,7 @@ Os demais pares continuam PENDENTES, nos blocos em que forem necessários (§10;
 - **Estabilidade:** um ID nunca muda de significado nem é reutilizado, inclusive depois que a regra deixar de existir.
 - **Catálogo:** a tabela abaixo é a fonte dos IDs. Começa vazia e recebe os IDs conforme as regras forem implementadas; cada inclusão gera versão nova deste documento.
 - **`reasonCode` × `appliedRules`:** não substituem um ao outro. O `reasonCode` diz por que esta ação (um código do catálogo acima); `appliedRules` lista as regras do código aplicadas no turno.
+- **Definição de `appliedRules` (v2.21).** Decisão do autor (2026-12-04): conjunto das regras de domínio ou controles que foram efetivamente relevantes para a decisão do turno, incluindo regras cuja violação foi detectada e alterou o resultado.
 
 | ID | Regra | Versão do DM em que entrou |
 | --- | --- | --- |
@@ -744,8 +748,11 @@ Os demais pares continuam PENDENTES, nos blocos em que forem necessários (§10;
 | `SD-INTERP-002` | Valor sem sustentação na conversa (ADR-009, condição 2) | v2.19 |
 | `SD-INTERP-003` | Conteúdo corrompido em campo de texto (ADR-009, condição 2) | v2.19 |
 | `SD-TOOL-001` | Tool sem efeito no Bloco 4 chamada pelo modelo (`proposeTicketDraft`, `requestHandoff`); nenhum efeito, texto fixo (`03-agent-flow.md`, nota de 2026-11-22) | v2.19 |
+| `SD-TICKET-001` | Um chamado só é apresentado quando é o único chamado confirmado na mensagem atual do funcionário, pelas formas da regra de extração, e a leitura devolve esse mesmo id (`03-agent-flow.md`, nota de 2026-12-04) | v2.21 |
 
-Nenhum ID registrado na v2.18. Os nove IDs iniciais entraram na v2.19 (decisão do autor, 2026-11-22).
+Nenhum ID registrado na v2.18. Os nove IDs iniciais entraram na v2.19 (decisão do autor, 2026-11-22). O `SD-TICKET-001` entrou na v2.21 (decisão do autor, 2026-12-04).
+
+**Critério de emissão do `SD-KB-001` (v2.21).** Decisão do autor (2026-12-04): o `SD-KB-001` entra em `appliedRules` quando alguma busca `SUCCESS` do turno (`origin` `MODEL` ou `CODE`) teve pelo menos um artigo rejeitado pelo filtro de aplicabilidade. Os ids rejeitados ficam só em memória: não vão ao modelo, à `evidence` nem ao funcionário.
 
 ### 3.16 IdempotencyRecord (registro técnico do ticket-service)
 
@@ -1414,8 +1421,19 @@ Itens do README **não** cobertos por este modelo, por pertencerem a outros arte
 | v2.18  | v2.17; decisões do autor sobre a parte web das fatias 1 e 2 do Bloco 4 (2026-11-22) | §3.5 e §7.1 (invariante 17): no máximo uma `Conversation` não encerrada por funcionário; retomada ao entrar; nascimento na primeira mensagem; conversa nova só depois de `CLOSED`; vale na persistência, com o risco do DDL manual registrado como [Inferência]. §3.12: `toolExecutions.origin` (`MODEL` ou `CODE`). §3.15: `PolicyReasonCode` ganha `KNOWLEDGE_ARTICLE`, `INFORMATION_REQUEST` e `TICKET_NOT_AVAILABLE`; semântica dos códigos usados no Bloco 4; mapeamento parcial da L5 (pares do Bloco 4); convenção e catálogo dos `appliedRules`, vazio. Cabeçalho "Estado" inalterado. |
 | v2.19  | v2.18; decisões do autor no plano do web do Bloco 4 (2026-11-22) | §3.12: `toolExecutions` com `sequence`, `stepIndex`, `args` e `result?`; semântica de `SUCCESS` e `FAILED`; forma reservada à recusa de validação do Mastra; limitação do Bloco 4 para o turno com falha estrutural; histórico dos turnos anteriores no formato do `toMessages` da tag e fase 2 do turno atual pela resposta da fase 1 em memória. §3.7 e §7.2: `ConversationTicketInteraction.decisionRecordId?` (só em `VIEWED`); `VIEWED` só com a política aprovada e o anexo `TICKET` na mensagem final, único por (`decisionRecordId`, `ticketId`); idempotência por `operationExecutionId` mantida para os demais tipos. §3.8: `TICKET_SELECTOR` com `refId` = id do `DecisionRecord`, verificado contra a conversa da mensagem e o funcionário da sessão, recuperado pelas evidências `TICKET` com a identidade da sessão, sem snapshot no Bloco 4. §3.15: semântica de `TOOL_FAILURE`, também citada na premissa da semântica dos códigos; par `ANSWER` → `TOOL_FAILURE`; falha do provider sem `DecisionRecord`; `ASK` → `INSUFFICIENT_INFORMATION` também para a condição 2 do ADR-009; nove IDs iniciais de `appliedRules`. §9, §10 e §11.2: remissões; §10, parágrafo do ADR-009: achado 2 fora do Bloco 4. Cabeçalho "Estado" inalterado. |
 | v2.20  | v2.19; decisões do autor na F7c do plano do web (2026-11-30) | §3.15: `PolicyReasonCode` ganha `ACTION_NOT_AVAILABLE`, com semântica; par do Bloco 4 `ANSWER` → `ACTION_NOT_AVAILABLE` para `HANDOFF`, `UPDATE_TICKET`, `REOPEN_TICKET` e `CLOSE_CONVERSATION`; `TOOL_FAILURE` abrange no Bloco 4 a tentativa de leitura sem resultado utilizável (falha técnica, rejeição da integração e chamada de leitura inválida do modelo), além da falha da busca, sem mudar a classificação das falhas do turno. Cabeçalho "Estado" inalterado. |
+| v2.21  | v2.20; decisões do autor na F8a do plano do web (2026-12-04) | §3.15: `SD-TICKET-001` no catálogo de `appliedRules`; critério de emissão do `SD-KB-001`; definição de `appliedRules`. §3.8: `TICKET.refId` = `ticketId`; no Bloco 4, no máximo um `TICKET` e um `TICKET_SELECTOR` por mensagem, nunca juntos. Cabeçalho "Estado" inalterado. |
 
 As decisões das versões v2 e v2.1 vieram da antiga README §4.2, aprovada na revisão da v2. Os modelos das seções 3 a 7 derivam da antiga README §4 (v2.2), que não existe mais no README. Esse registro é apenas histórico; o corpo deste documento não cita mais essas seções.
+
+### Alterações da v2.20 para a v2.21
+
+| Item | Seção(ões) | Efeito |
+| --- | --- | --- |
+| `SD-TICKET-001` | 3.15 | Novo ID no catálogo de `appliedRules`: chamado apresentado só quando é o único confirmado na mensagem atual e a leitura devolve o mesmo id |
+| Critério do `SD-KB-001` | 3.15 | Emitido quando alguma busca `SUCCESS` do turno teve artigo rejeitado pelo filtro de aplicabilidade |
+| Definição de `appliedRules` | 3.15 | Regras ou controles efetivamente relevantes para a decisão do turno, inclusive violações detectadas que alteraram o resultado |
+| Anexo `TICKET` e limite de anexos | 3.8 | `TICKET.refId` = `ticketId`; no Bloco 4, no máximo um `TICKET` e um `TICKET_SELECTOR` por mensagem, nunca juntos |
+| Cabeçalho e histórico | cabeçalho, 14 | Versão 2.21. "Estado" inalterado |
 
 ### Alterações da v2.19 para a v2.20
 

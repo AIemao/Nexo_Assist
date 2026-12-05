@@ -205,8 +205,12 @@ const referenceByTool = descriptor.byTool as Record<string, FieldEntry[]>;
 // O resultado que chegou ao modelo (mensagem tool da segunda requisição da fase 1).
 async function productResult(variant: ProductVariant) {
   ticketService.script(variant.ticketReplies ?? [{ status: 500 }]);
+  // F8a-1 (nexo-agent-contract-v3): a viewMyTicket só lê o chamado confirmado na mensagem atual; as
+  // variantes citam o id pedido, como o ENT-1. A estrutura dos resultados não muda.
+  const ticketId = variant.tool === "viewMyTicket" ? (variant.call[2] as { ticketId: string }).ticketId : undefined;
   await turn({
     script: [toolCalls(variant.call), text("x")],
+    ...(ticketId === undefined ? {} : { input: `Qual o status do chamado ${ticketId}?` }),
     ...(variant.messages === undefined ? {} : { messages: variant.messages }),
     ...(variant.failingArticles === true
       ? {
@@ -315,7 +319,7 @@ describe("equivalência com a referência da V4", () => {
     expect(allowlist.deviations["D-7"]).toBe(
       "D-7 — Aprovado em 2026-11-27. Para as tools preexistentes `searchArticles` e `listMyTickets`, o produto introduz `{ available: false }` como resultado de falha técnica. Essa variante não possui equivalente na linha de base V4. A `viewMyTicket` não integra este desvio, pois sua superfície é inteiramente nova e está coberta pelo D-1.",
     );
-    expect(allowlist.agentContractVersion).toBe("nexo-agent-contract-v2");
+    expect(allowlist.agentContractVersion).toBe("nexo-agent-contract-v3");
   });
 
   it("resultados: as variantes de mesmo papel que a referência têm a mesma estrutura, salvo as da allowlist", () => {

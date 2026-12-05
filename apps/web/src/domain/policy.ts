@@ -36,7 +36,7 @@ export const BLOCK4_POLICY_PAIRS = [
 export const isBlock4Pair = (outcome: PolicyOutcome, reasonCode: PolicyReasonCode): boolean =>
   BLOCK4_POLICY_PAIRS.some(([o, r]) => o === outcome && r === reasonCode);
 
-// DM §3.15, catálogo de appliedRules (nove IDs iniciais, v2.19).
+// DM §3.15, catálogo de appliedRules (nove IDs iniciais, v2.19; SD-TICKET-001 na v2.21, F8a-1).
 export const APPLIED_RULE_IDS = [
   "SD-KB-001",
   "SD-KB-002",
@@ -47,6 +47,7 @@ export const APPLIED_RULE_IDS = [
   "SD-INTERP-002",
   "SD-INTERP-003",
   "SD-TOOL-001",
+  "SD-TICKET-001",
 ] as const;
 export type AppliedRuleId = (typeof APPLIED_RULE_IDS)[number];
 

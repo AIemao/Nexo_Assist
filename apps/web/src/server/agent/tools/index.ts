@@ -2,12 +2,13 @@ import { createTool } from "@mastra/core/tools";
 import { AFFECTED_SCOPES, COMMITMENT_RISKS, TICKET_CATEGORIES, TICKET_TYPES, WORK_IMPACTS } from "@nexo/contracts";
 import { z } from "zod";
 import type { ArticleRepository } from "../../knowledge/articles";
-import { executeSearchArticles } from "../../knowledge/search-articles";
+import { executeSearchArticles, type SearchArticlesOutcome } from "../../knowledge/search-articles";
 import type { ErrorLogger } from "../../observability/error-log";
 import { executeListMyTickets, listMyTicketsInputSchema, type TicketReadDeps } from "../../tickets/list-my-tickets";
-import { executeViewMyTicket } from "../../tickets/view-my-ticket";
+import { isTicketReferenceConfirmed } from "../../tickets/ticket-reference";
+import { executeViewMyTicket, type ViewMyTicketOutcome } from "../../tickets/view-my-ticket";
 import { ARGUMENT_DESCRIPTIONS_V4, TOOL_DESCRIPTIONS_V4 } from "../baseline/v4/descriptions";
-import { VIEW_MY_TICKET_DESCRIPTION, VIEW_MY_TICKET_NAME, viewMyTicketInputSchema } from "../extensions/view-my-ticket";
+import { VIEW_MY_TICKET_DESCRIPTION, VIEW_MY_TICKET_NAME, VIEW_MY_TICKET_NOT_FOUND, viewMyTicketInputSchema } from "../extensions/view-my-ticket";
 import { runTool } from "./turn-context";
 
 // Tools do agent (W8.2, W8.5; plano PW-8 e PW-9). Nomes, descrições e schemas das quatro tools da V4
@@ -42,6 +43,15 @@ export const requestHandoffInputSchema = z.strictObject({
 export const PROPOSAL_NOT_AVAILABLE = Object.freeze({ accepted: false, reason: "PROPOSAL_NOT_AVAILABLE" } as const);
 export const HANDOFF_NOT_AVAILABLE = Object.freeze({ accepted: false, reason: "HANDOFF_NOT_AVAILABLE" } as const);
 
+// Leitura não confirmada (F8a-1): a mesma negação constante que o modelo já recebe, sem variante nova;
+// unverified só vai ao diagnóstico em memória.
+export const VIEW_UNVERIFIED_OUTCOME = Object.freeze({ status: "SUCCESS", result: VIEW_MY_TICKET_NOT_FOUND, unverified: true } as const);
+
+// Ids rejeitados pelo filtro de aplicabilidade, para o diagnóstico em memória (SD-KB-001); ao modelo vai
+// só o result.
+const withRejections = (outcome: SearchArticlesOutcome) =>
+  outcome.status === "SUCCESS" ? { ...outcome, rejectedByApplicability: outcome.meta.rejectedByApplicability } : outcome;
+
 export interface AgentToolDeps {
   articles: ArticleRepository;
   ticketService: TicketReadDeps["ticketService"];
@@ -58,7 +68,7 @@ export function createAgentTools(deps: AgentToolDeps) {
       description: TOOL_DESCRIPTIONS_V4.searchArticles,
       inputSchema: searchArticlesInputSchema,
       execute: (input, context) =>
-        runTool(context, (turn) => executeSearchArticles(input, { messages: turn.messages }, { articles: deps.articles, logError: deps.logError }), {
+        runTool(context, (turn) => withRejections(executeSearchArticles(input, { messages: turn.messages }, { articles: deps.articles, logError: deps.logError })), {
           logContext: "knowledge",
           logError: deps.logError,
         }),
@@ -86,8 +96,15 @@ export function createAgentTools(deps: AgentToolDeps) {
       id: VIEW_MY_TICKET_NAME,
       description: VIEW_MY_TICKET_DESCRIPTION,
       inputSchema: viewMyTicketInputSchema,
+      // Confirmação do chamado pedido antes de qualquer chamada ao ticket-service (F8a-1;
+      // nexo-agent-contract-v3): argumento não confirmado na mensagem atual → { found: false } sintético.
       execute: (input, context) =>
-        runTool(context, (turn) => executeViewMyTicket(input, { actor: turn.actor }, ticketDeps), { logContext: "tickets", logError: deps.logError }),
+        runTool(
+          context,
+          async (turn): Promise<ViewMyTicketOutcome | typeof VIEW_UNVERIFIED_OUTCOME> =>
+            isTicketReferenceConfirmed(input.ticketId, turn.currentEmployeeText) ? executeViewMyTicket(input, { actor: turn.actor }, ticketDeps) : VIEW_UNVERIFIED_OUTCOME,
+          { logContext: "tickets", logError: deps.logError },
+        ),
     }),
   };
 }

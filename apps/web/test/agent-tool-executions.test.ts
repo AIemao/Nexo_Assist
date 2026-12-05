@@ -260,7 +260,8 @@ describe("fronteira e segurança do agent (item 8)", () => {
 
   it("leitura válida: o ator do ticket-service é sempre o da sessão", async () => {
     ticketService.script([{ status: 200, body: DETAIL_A1 }]);
-    const { phase1 } = await turn({ script: [toolCalls(["A1", "viewMyTicket", { ticketId: DETAIL_A1.id }]), text("fim")] });
+    // F8a-1: o chamado precisa estar confirmado na mensagem atual.
+    const { phase1 } = await turn({ input: `Qual o status do chamado ${DETAIL_A1.id}?`, script: [toolCalls(["A1", "viewMyTicket", { ticketId: DETAIL_A1.id }]), text("fim")] });
     expect(phase1.toolExecutions[0]).toMatchObject({ name: "viewMyTicket", status: "SUCCESS", result: { found: true } });
     expect(ticketService.requests).toHaveLength(1);
     expect(ticketService.requests[0]?.headers["x-actor-employee-id"]).toBe("EMP-A");
@@ -289,7 +290,10 @@ describe("fronteira e segurança do agent (item 8)", () => {
 
   it("leitura com falha persistente: três tentativas, FAILED com { available: false } no registro e no modelo", async () => {
     ticketService.script([{ status: 503 }]);
-    const { phase1 } = await turn({ script: [toolCalls(["A1", "listMyTickets", {}], ["B1", "viewMyTicket", { ticketId: DETAIL_A1.id }]), text("fim")] });
+    const { phase1 } = await turn({
+      input: `Meus chamados e o chamado ${DETAIL_A1.id}`,
+      script: [toolCalls(["A1", "listMyTickets", {}], ["B1", "viewMyTicket", { ticketId: DETAIL_A1.id }]), text("fim")],
+    });
     expect(ticketService.requests).toHaveLength(6);
     expect(phase1.toolExecutions.map((e) => [e.name, e.status, e.result])).toStrictEqual([
       ["listMyTickets", "FAILED", { available: false }],

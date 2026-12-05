@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { Conversation, Message } from "../../domain/conversation";
+import type { Conversation, Message, MessageAttachment } from "../../domain/conversation";
 import type { TurnInput, TurnOutcome } from "../agent/turn";
 import { readBodyText } from "../http/body";
 import { errorTypeOf, type ErrorLogger } from "../observability/error-log";
@@ -11,7 +11,8 @@ import { readSessionCookie } from "../session/cookie";
 import { findValidSession } from "../session/session-service";
 import { startEmployeeTurn } from "./conversation-service";
 import type { InFlightTurns } from "./in-flight";
-import { decidePrePolicy, PRE_POLICY_TEXTS } from "./pre-policy";
+import { decidePolicy } from "./policy";
+import { POLICY_TEXTS } from "./policy-texts";
 import { buildTurnInput } from "./turn-history";
 
 // POST /api/messages (F7c; ADR-013, nota de 2026-11-30): o turno do funcionário de ponta a ponta até a
@@ -24,9 +25,11 @@ import { buildTurnInput } from "./turn-history";
 //    tentativa da UoW inteira só em P2002; conversa que não está AI_ACTIVE → 409 (invariante 14);
 // 5. leitura do histórico numa UoW própria (só leitura);
 // 6. turno da F7b, sem nenhuma escrita, com o sinal da requisição (TURN_CANCELLED);
-// 7. PRE_POLICY e UoW 2: DecisionRecord e mensagem do agent na mesma transação; no turno com falha, só a
-//    mensagem do agent com texto fixo. A UoW 2 roda sem o sinal da requisição e não altera a
-//    Conversation nesta fatia (flow, stage e ConversationTicket entram na F8).
+// 7. UoW 2, numa tentativa: id do DecisionRecord, política (F8a-1, função pura), DecisionRecord, mensagem
+//    do agent com os anexos e o contexto da conversa (updateMany só em AI_ACTIVE; sem a conversa
+//    esperada, nada é gravado e a resposta é 409). No turno com falha, só a mensagem do agent com texto
+//    fixo, sem tocar a Conversation. A UoW 2 roda sem o sinal da requisição. Numa nova tentativa (P2002),
+//    id, política, anexos e mensagem são recalculados do zero.
 // Nenhuma nova tentativa em P1008 ou SQLITE_BUSY: falha limpa (500). Conexão marcada como indisponível:
 // 503. As respostas de erro levam só { message }.
 
@@ -43,6 +46,8 @@ export const MESSAGE_ROUTE_MESSAGES = Object.freeze({
   attachments: "anexos ainda não são suportados",
   turnInProgress: "Ainda estou respondendo a mensagem anterior.",
   notActive: "Esta conversa não está com o assistente.",
+  // UoW 2 (F8a-1): a conversa deixou de estar AI_ACTIVE durante o turno.
+  conversationChanged: "Esta conversa não está mais com o assistente.",
   cancelled: "A requisição foi cancelada.",
   internal: "Erro interno. Tente de novo mais tarde.",
   unavailable: "Serviço indisponível no momento. Tente de novo mais tarde.",
@@ -60,7 +65,16 @@ export interface PostMessageDeps {
 export interface PostMessageResponse {
   conversationId: string;
   employeeMessage: { id: string; createdAt: string };
-  agentMessage: { id: string; content: string; createdAt: string };
+  // F8a-1: sempre presente ([] quando não há); só referências, nenhum dado do chamado.
+  agentMessage: { id: string; content: string; createdAt: string; attachments: MessageAttachment[] };
+}
+
+// A conversa não estava em AI_ACTIVE na atualização condicional da UoW 2: a transação é desfeita.
+export class ConversationChangedError extends Error {
+  constructor() {
+    super("a conversa não está mais em AI_ACTIVE");
+    this.name = "ConversationChangedError";
+  }
 }
 
 const json = (status: number, body: unknown): Response => Response.json(body, { status });
@@ -111,13 +125,13 @@ async function withUniqueRetry<T>(run: () => Promise<T>): Promise<T> {
 type Step = "SESSION" | "UOW1" | "READ" | "TURN" | "UOW2";
 
 function persistenceFailure(deps: PostMessageDeps, step: Step, failure: unknown): Response {
-  const status = failure instanceof DatabaseUnavailableError ? 503 : 500;
+  const status = failure instanceof DatabaseUnavailableError ? 503 : failure instanceof ConversationChangedError ? 409 : 500;
   try {
     deps.logError({ context: "messages", errorType: errorTypeOf(failure), step, status });
   } catch {
     // O registro não muda a resposta.
   }
-  return error(status, status === 503 ? MESSAGE_ROUTE_MESSAGES.unavailable : MESSAGE_ROUTE_MESSAGES.internal);
+  return error(status, status === 503 ? MESSAGE_ROUTE_MESSAGES.unavailable : status === 409 ? MESSAGE_ROUTE_MESSAGES.conversationChanged : MESSAGE_ROUTE_MESSAGES.internal);
 }
 
 export async function handlePostMessage(request: Request, deps: PostMessageDeps): Promise<Response> {
@@ -190,18 +204,19 @@ async function runMessageTurn(request: Request, deps: PostMessageDeps, employeeI
     return error(499, MESSAGE_ROUTE_MESSAGES.cancelled);
   }
 
-  // UoW 2, sem o sinal da requisição.
+  // UoW 2, sem o sinal da requisição. Tudo é calculado dentro da tentativa.
   let agentMessage: Message;
   try {
     agentMessage = await withUniqueRetry(() =>
-      deps.unitOfWork.execute(async ({ messages, decisionRecords }) => {
+      deps.unitOfWork.execute(async ({ conversations, messages, decisionRecords }) => {
         const createdAt = deps.clock.now().toISOString();
         if (outcome.kind === "FAILED") {
-          return messages.append({ id: deps.ids.generate(), conversationId: conversation.id, author: { type: "AGENT" }, content: PRE_POLICY_TEXTS.FALHA, attachments: [], createdAt });
+          return messages.append({ id: deps.ids.generate(), conversationId: conversation.id, author: { type: "AGENT" }, content: POLICY_TEXTS.FALHA, attachments: [], createdAt });
         }
-        const decision = decidePrePolicy(outcome);
+        const decisionRecordId = deps.ids.generate();
+        const decision = decidePolicy({ turn: outcome, currentEmployeeText: content, context: conversation.interactionContext, decisionRecordId });
         const record: DecisionRecord = {
-          id: deps.ids.generate(),
+          id: decisionRecordId,
           conversationId: conversation.id,
           interpretation: outcome.interpretation,
           policy: decision.policy,
@@ -210,15 +225,18 @@ async function runMessageTurn(request: Request, deps: PostMessageDeps, employeeI
           createdAt,
         };
         await decisionRecords.create(record);
-        return messages.append({
+        const message = await messages.append({
           id: deps.ids.generate(),
           conversationId: conversation.id,
           author: { type: "AGENT" },
           content: decision.text,
           decisionRecordId: record.id,
-          attachments: [],
+          attachments: decision.attachments,
           createdAt,
         });
+        // D12: o contexto só muda com a conversa em AI_ACTIVE; senão, a UoW inteira é desfeita.
+        if ((await conversations.updateInteractionContextIfActive(conversation.id, decision.nextContext, createdAt)) !== 1) throw new ConversationChangedError();
+        return message;
       }),
     );
   } catch (failure) {
@@ -228,7 +246,7 @@ async function runMessageTurn(request: Request, deps: PostMessageDeps, employeeI
   const response: PostMessageResponse = {
     conversationId: conversation.id,
     employeeMessage: { id: employeeMessage.id, createdAt: employeeMessage.createdAt },
-    agentMessage: { id: agentMessage.id, content: agentMessage.content, createdAt: agentMessage.createdAt },
+    agentMessage: { id: agentMessage.id, content: agentMessage.content, createdAt: agentMessage.createdAt, attachments: agentMessage.attachments },
   };
   return json(200, response);
 }

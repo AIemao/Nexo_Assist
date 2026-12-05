@@ -1,5 +1,5 @@
 {
-  "agentContractVersion": "nexo-agent-contract-v2",
+  "agentContractVersion": "nexo-agent-contract-v3",
   "description": "Allowlist da W8.3 (ADR-009, nota de 2026-11-27): diferenças autorizadas entre o que o modelo vê no produto e a referência da V4 (test/baseline/v4/). Uma entrada por diferença: projection (caso de captura, C1 ou C1-R, e caminho exato na projeção dos corpos) ou result (tool, variante e caminho na estrutura do resultado; sem caminho, a variante inteira; sem variante, a tool inteira). O teste de equivalência falha com diferença sem entrada e com entrada sem diferença.",
   "deviations": {
     "D-1": "viewMyTicket: tool nova (descrição, schema e resultado), registrada depois das quatro tools da V4.",
